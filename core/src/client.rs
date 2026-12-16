@@ -4,6 +4,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::resolve::{read_json, API_TIMEOUT, MAX_API_RESPONSE};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
 
@@ -29,6 +30,40 @@ pub struct WorldInfo {
 pub struct PushResponse {
     pub version: u64,
 }
+
+/// One file of a synced map item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapFile {
+    pub sha256: String,
+    pub size: u64,
+    /// Modification time, ms since the Unix epoch.
+    pub mtime: i64,
+}
+
+/// Path (relative to the map item, `/`-separated) -> file.
+pub type MapManifest = BTreeMap<String, MapFile>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MapState {
+    pub id: String,
+    pub revision: u64,
+    pub files: MapManifest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MapInfo {
+    pub id: String,
+    pub revision: u64,
+    pub files: u64,
+    pub size: u64,
+    pub updated_at: i64,
+    pub updated_by: Option<String>,
+}
+
+/// Largest map manifest the client accepts.
+pub const MAX_MAP_MANIFEST: u64 = 64 * 1024 * 1024;
+/// Largest blob batch the client accepts.
+pub const MAX_MAP_BATCH: u64 = 2 * crate::maps::BATCH_BYTES + 16 * 1024 * 1024;
 
 /// Largest world snapshot the client will download.
 pub const MAX_WORLD_DOWNLOAD: u64 = 16 * 1024 * 1024 * 1024;
@@ -59,6 +94,15 @@ impl SyncClient {
 
     fn world_url(&self, id: &str, suffix: &str) -> url::Url {
         let mut u = self.url("v1/worlds/");
+        u.path_segments_mut().expect("base url").pop_if_empty().push(id);
+        if !suffix.is_empty() {
+            u.path_segments_mut().expect("base url").push(suffix);
+        }
+        u
+    }
+
+    fn map_url(&self, id: &str, suffix: &str) -> url::Url {
+        let mut u = self.url("v1/maps/");
         u.path_segments_mut().expect("base url").pop_if_empty().push(id);
         if !suffix.is_empty() {
             u.path_segments_mut().expect("base url").push(suffix);
@@ -133,6 +177,75 @@ impl SyncClient {
         let resp = self.http.delete(self.world_url(id, "lock")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
         Self::check(resp).await?;
         Ok(())
+    }
+
+    pub async fn list_maps(&self) -> Result<Vec<MapInfo>> {
+        let resp = self.http.get(self.url("v1/maps")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
+        read_json(Self::check(resp).await?, MAX_API_RESPONSE).await
+    }
+
+    /// Current manifest of a map item, or None if the server has never seen it.
+    pub async fn map(&self, id: &str) -> Result<Option<MapState>> {
+        let resp = self.http.get(self.map_url(id, "")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(read_json(Self::check(resp).await?, MAX_MAP_MANIFEST).await?))
+    }
+
+    /// Which of these blobs the server does not have.
+    pub async fn map_missing(&self, id: &str, shas: &[String]) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Missing {
+            missing: Vec<String>,
+        }
+        let resp = self
+            .http
+            .post(self.map_url(id, "missing"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "shas": shas }))
+            .timeout(API_TIMEOUT)
+            .send()
+            .await?;
+        Ok(read_json::<Missing>(Self::check(resp).await?, MAX_API_RESPONSE).await?.missing)
+    }
+
+    /// Upload a blob batch (see [`crate::maps::blob_tar`]).
+    pub async fn map_upload(&self, id: &str, tar: Vec<u8>) -> Result<()> {
+        let resp = self
+            .http
+            .post(self.map_url(id, "blobs"))
+            .bearer_auth(&self.token)
+            .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
+            .body(tar)
+            .send()
+            .await?;
+        Self::check(resp).await?;
+        Ok(())
+    }
+
+    /// Download a blob batch as a tar.
+    pub async fn map_fetch(&self, id: &str, shas: &[String]) -> Result<Vec<u8>> {
+        let resp = self
+            .http
+            .post(self.map_url(id, "fetch"))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({ "shas": shas }))
+            .send()
+            .await?;
+        crate::resolve::read_limited(Self::check(resp).await?, MAX_MAP_BATCH).await
+    }
+
+    /// Commit a new manifest on top of `base` (optimistic concurrency).
+    pub async fn map_commit(&self, id: &str, base: u64, files: &MapManifest) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Rev {
+            revision: u64,
+        }
+        let mut url = self.map_url(id, "manifest");
+        url.query_pairs_mut().append_pair("base_revision", &base.to_string());
+        let resp = self.http.put(url).bearer_auth(&self.token).json(files).send().await?;
+        Ok(read_json::<Rev>(Self::check(resp).await?, MAX_API_RESPONSE).await?.revision)
     }
 
     /// Upload a snapshot. `base` is the version the local copy came from;

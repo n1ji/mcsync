@@ -77,6 +77,8 @@ pub struct Settings {
     pub launchers: LauncherOverrides,
     /// Pull + lock before launch, push + unlock on exit.
     pub auto_mode: bool,
+    /// JourneyMap / Xaero map sync.
+    pub maps: crate::maps::MapSettings,
 }
 
 impl Default for Settings {
@@ -89,6 +91,7 @@ impl Default for Settings {
             export_dir: data.join("exports"),
             launchers: LauncherOverrides::default(),
             auto_mode: false,
+            maps: crate::maps::MapSettings::default(),
         }
     }
 }
