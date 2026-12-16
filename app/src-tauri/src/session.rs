@@ -187,10 +187,14 @@ pub async fn start(handle: AppHandle, key: String) -> CmdResult<()> {
     }
     let has_conflicts = !conflicts.is_empty();
     app(&handle).sessions.update(&key, |s| s.conflicts = conflicts);
+    // Maps have no lock; merge them before the game starts writing.
+    let (reports, errors) =
+        crate::sync_instance_maps(&app(&handle), &c.settings, &c.client, &c.game_dir, &c.slug, None).await;
+    let maps_note = crate::maps_summary(&reports, &errors).map(|m| format!(" {m}.")).unwrap_or_default();
     if has_conflicts {
-        set_phase(&handle, &key, Phase::NeedsAttention, Some("Resolve conflicts before launching.".into()));
+        set_phase(&handle, &key, Phase::NeedsAttention, Some(format!("Resolve conflicts before launching.{maps_note}")));
     } else {
-        set_phase(&handle, &key, Phase::WaitingForGame, Some("Launch the instance from your launcher.".into()));
+        set_phase(&handle, &key, Phase::WaitingForGame, Some(format!("Launch the instance from your launcher.{maps_note}")));
     }
     tokio::spawn(run(handle, key, c));
     Ok(())
@@ -281,17 +285,21 @@ async fn push_all(handle: &AppHandle, key: &str, c: &Ctx) {
         }
         let _ = c.client.unlock(&wr.id).await;
     }
+    // The game has exited: merge map data too. Map problems don't fail the session.
+    let (reports, map_errors) =
+        crate::sync_instance_maps(&app(handle), &c.settings, &c.client, &c.game_dir, &c.slug, None).await;
+    let maps_note = crate::maps_summary(&reports, &map_errors).map(|m| format!(" {m}.")).unwrap_or_default();
     let pending: Vec<String> = conflicts.iter().map(|c| c.world.clone()).collect();
     app(handle).sessions.update(key, |s| {
         s.worlds = pending;
         s.conflicts = conflicts.clone();
     });
     if !conflicts.is_empty() {
-        set_phase(handle, key, Phase::NeedsAttention, Some("Some worlds changed on another device.".into()));
+        set_phase(handle, key, Phase::NeedsAttention, Some(format!("Some worlds changed on another device.{maps_note}")));
     } else if !errors.is_empty() {
-        set_phase(handle, key, Phase::Failed, Some(errors.join("; ")));
+        set_phase(handle, key, Phase::Failed, Some(format!("{}{maps_note}", errors.join("; "))));
     } else {
-        set_phase(handle, key, Phase::Done, Some("Worlds pushed and unlocked.".into()));
+        set_phase(handle, key, Phase::Done, Some(format!("Worlds pushed and unlocked.{maps_note}")));
     }
 }
 

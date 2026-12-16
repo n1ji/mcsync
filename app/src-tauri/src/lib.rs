@@ -14,7 +14,8 @@ use mcsync_core::launcher::{self, Instance, Launcher, WriteOutcome};
 use mcsync_core::manifest::{slugify, Manifest};
 use mcsync_core::pack::{self, ApplyReport, ExportReport, InstallReport};
 use mcsync_core::resolve::{http_client, Resolver};
-use mcsync_core::state::{instance_key, world_key, SyncState};
+use mcsync_core::maps::{self, MapReport};
+use mcsync_core::state::{instance_key, map_key, world_key, SyncState};
 use mcsync_core::sync::{self, Outcome, Resolution, WorldRef};
 use mcsync_core::{process, world};
 use serde::Serialize;
@@ -185,6 +186,16 @@ struct WorldView {
 }
 
 #[derive(Serialize)]
+struct MapView {
+    label: String,
+    name: String,
+    id: String,
+    server_revision: Option<u64>,
+    last_synced: Option<u64>,
+    status: &'static str,
+}
+
+#[derive(Serialize)]
 struct Detail {
     pack: String,
     pack_exists: bool,
@@ -192,6 +203,7 @@ struct Detail {
     running: bool,
     worlds: Vec<WorldView>,
     server_error: Option<String>,
+    maps: Vec<MapView>,
 }
 
 #[tauri::command]
@@ -241,14 +253,95 @@ async fn instance_detail(app: State<'_, Arc<AppState>>, key: String) -> CmdResul
         };
         worlds.push(WorldView { name, id, local, base_version: base, local_changed, server_version, lock_holder, status });
     }
+    let maps = map_views(&s, &inst, &slug, &state, client.as_ref(), &mut server_error).await;
     Ok(Detail {
         pack_exists: manifest.is_some(),
         manual: manifest.map(|m| m.manual_files().map(|f| f.path.clone()).collect()).unwrap_or_default(),
         pack: slug,
         running: !process::find_game_processes(&inst.game_dir).is_empty(),
+        maps,
         worlds,
         server_error,
     })
+}
+
+async fn map_views(
+    s: &Settings,
+    inst: &Instance,
+    slug: &str,
+    state: &SyncState,
+    client: Option<&SyncClient>,
+    server_error: &mut Option<String>,
+) -> Vec<MapView> {
+    let items = maps::list_map_items(&inst.game_dir, &s.maps);
+    let mut server = std::collections::BTreeMap::new();
+    if let (Some(c), false) = (client, items.is_empty()) {
+        match c.list_maps().await {
+            Ok(list) => server.extend(list.into_iter().map(|m| (m.id, m.revision))),
+            Err(e) => {
+                server_error.get_or_insert(e.to_string());
+            }
+        }
+    }
+    items
+        .into_iter()
+        .map(|it| {
+            let id = it.id(slug);
+            let server_revision = server.get(&id).copied();
+            let last_synced = state.maps.get(&map_key(&inst.game_dir, &id)).copied();
+            let status = match (server_revision, last_synced) {
+                (None, _) => "local_only",
+                (Some(sv), Some(l)) if sv == l => "synced",
+                _ => "behind",
+            };
+            MapView { label: it.label(), name: it.name, id, server_revision, last_synced, status }
+        })
+        .collect()
+}
+
+/// Sync every map item of an instance (or just `only`). Errors per item are
+/// collected so one bad map doesn't stop the others.
+pub async fn sync_instance_maps(
+    app: &AppState,
+    s: &Settings,
+    c: &SyncClient,
+    game_dir: &std::path::Path,
+    slug: &str,
+    only: Option<&str>,
+) -> (Vec<MapReport>, Vec<String>) {
+    let mut reports = Vec::new();
+    let mut errors = Vec::new();
+    for it in maps::list_map_items(game_dir, &s.maps).into_iter().filter(|i| only.is_none_or(|n| i.name == n)) {
+        let id = it.id(slug);
+        match maps::sync_map(c, &it, &id, &maps::MapPaths::default_for(&id)).await {
+            Ok(r) => {
+                app.sync.lock().await.maps.insert(map_key(game_dir, &id), r.revision);
+                reports.push(r);
+            }
+            Err(e) => errors.push(format!("{}: {e}", it.label())),
+        }
+    }
+    if let Err(e) = app.save_state().await {
+        errors.push(e);
+    }
+    (reports, errors)
+}
+
+/// One-line summary of a map sync for status messages.
+pub fn maps_summary(reports: &[MapReport], errors: &[String]) -> Option<String> {
+    if reports.is_empty() && errors.is_empty() {
+        return None;
+    }
+    let moved: usize = reports.iter().map(|r| r.downloaded + r.uploaded + r.merged).sum();
+    let mut s = format!("Maps: {} synced ({moved} files moved or merged)", reports.len());
+    let unmerged: usize = reports.iter().map(|r| r.unmerged.len()).sum();
+    if unmerged > 0 {
+        s.push_str(&format!(", {unmerged} waypoint files in an unknown format kept the newer copy"));
+    }
+    if !errors.is_empty() {
+        s.push_str(&format!("; failed: {}", errors.join("; ")));
+    }
+    Some(s)
 }
 
 // ---------- packs ----------
@@ -400,6 +493,22 @@ pub fn record_world_in_pack(s: &Settings, slug: &str, world: &str) -> CmdResult<
     Ok(())
 }
 
+// ---------- maps ----------
+
+#[tauri::command]
+async fn sync_maps(app: State<'_, Arc<AppState>>, key: String, item: Option<String>) -> CmdResult<Vec<MapReport>> {
+    let s = settings()?;
+    let (_, inst) = find_instance(&s, &key)?;
+    check_not_running(&inst)?;
+    let c = client(&s)?;
+    let slug = slug_for(&*app.sync.lock().await, &inst);
+    let (reports, errors) = sync_instance_maps(&app, &s, &c, &inst.game_dir, &slug, item.as_deref()).await;
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(reports)
+}
+
 // ---------- sessions (auto mode) ----------
 
 #[tauri::command]
@@ -488,7 +597,13 @@ fn reveal_path(handle: AppHandle, path: PathBuf) -> CmdResult<()> {
         || canon.components().any(|c| {
             let c = c.as_os_str();
             c == world::LOCAL_BACKUPS || c == pack::BACKUP_DIR
-        });
+        })
+        || canon.starts_with(
+            mcsync_core::config::data_dir()
+                .join("map-backups")
+                .canonicalize()
+                .unwrap_or_else(|_| mcsync_core::config::data_dir().join("map-backups")),
+        );
     if !allowed {
         return Err("Only export files and mcsync backups can be revealed.".into());
     }
@@ -518,6 +633,7 @@ pub fn run() {
             move_pack,
             pull_world,
             push_world,
+            sync_maps,
             start_play,
             resolve_session_conflict,
             stop_session,

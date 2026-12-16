@@ -5,6 +5,7 @@ use mcsync_core::config::{Secret, Settings};
 use mcsync_core::git::PackRepo;
 use mcsync_core::launcher::{self, Instance, Launcher, LauncherKind, WriteOutcome};
 use mcsync_core::manifest::{slugify, write_mrpack};
+use mcsync_core::maps;
 use mcsync_core::pack;
 use mcsync_core::resolve::{http_client, Resolver};
 use mcsync_core::state::{instance_key, SyncState};
@@ -131,6 +132,19 @@ enum Cmd {
         #[arg(long)]
         world: String,
     },
+    /// List JourneyMap / Xaero map data of an instance and the maps on the server
+    Maps {
+        #[command(flatten)]
+        inst: InstanceArg,
+    },
+    /// Merge map data (tiles: newest wins; waypoints: union) with the server
+    SyncMaps {
+        #[command(flatten)]
+        inst: InstanceArg,
+        /// Only this world/server folder name (default: all)
+        #[arg(long)]
+        item: Option<String>,
+    },
     /// Show or change settings
     Config {
         #[command(subcommand)]
@@ -225,6 +239,11 @@ fn sync_client(settings: &Settings) -> Result<SyncClient> {
 
 fn pack_slug(state: &SyncState, inst: &Instance) -> String {
     state.pack_for(inst).map(str::to_string).unwrap_or_else(|| slugify(&inst.name))
+}
+
+/// Comma-separated list of relative folders.
+fn split_list(v: &str) -> Vec<String> {
+    v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
 fn choice(c: Option<Choice>) -> Option<Resolution> {
@@ -391,6 +410,45 @@ async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
             client.unlock(&world::world_id(&pack_slug(&state, &instance), &world)).await?;
             println!("Unlocked.");
         }
+        Cmd::Maps { inst } => {
+            let (_, instance) = find_instance(&settings, &inst)?;
+            let pack = pack_slug(&state, &instance);
+            for item in maps::list_map_items(&instance.game_dir, &settings.maps) {
+                println!("{}\t{}\t{}", item.label(), item.id(&pack), item.dir.display());
+            }
+            if let Ok(client) = sync_client(&settings) {
+                println!("\nOn the server:\n{}", serde_json::to_string_pretty(&client.list_maps().await?)?);
+            }
+        }
+        Cmd::SyncMaps { inst, item } => {
+            let (_, instance) = find_instance(&settings, &inst)?;
+            if !mcsync_core::process::find_game_processes(&instance.game_dir).is_empty() {
+                bail!("Minecraft is running from this instance; close it first so the map mod doesn't overwrite merged files");
+            }
+            let client = sync_client(&settings)?;
+            let pack = pack_slug(&state, &instance);
+            let items: Vec<_> = maps::list_map_items(&instance.game_dir, &settings.maps)
+                .into_iter()
+                .filter(|i| item.as_deref().is_none_or(|n| i.name == n))
+                .collect();
+            if items.is_empty() {
+                bail!("no map data found (looked in {:?}); see `mcsync config show` for map roots", settings.maps);
+            }
+            for it in items {
+                let id = it.id(&pack);
+                let r = maps::sync_map(&client, &it, &id, &maps::MapPaths::default_for(&id)).await?;
+                println!(
+                    "{}: revision {}, {} downloaded, {} uploaded, {} waypoint files merged",
+                    r.label, r.revision, r.downloaded, r.uploaded, r.merged
+                );
+                for u in &r.unmerged {
+                    println!("  ! {u}: unknown waypoint format, kept the newer copy (other one is in the backup)");
+                }
+                for b in &r.backups {
+                    println!("  backup of overwritten files: {}", b.display());
+                }
+            }
+        }
         Cmd::Config { cmd } => match cmd {
             ConfigCmd::Show => {
                 println!("# {}", Settings::path().display());
@@ -410,6 +468,10 @@ async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
                     "modrinth-dir" => settings.launchers.modrinth = opt(&value).map(Into::into),
                     "curseforge-dir" => settings.launchers.curseforge = opt(&value).map(Into::into),
                     "auto-mode" => settings.auto_mode = value.parse()?,
+                    "map-sync" => settings.maps.enabled = value.parse()?,
+                    "journeymap-roots" => settings.maps.journeymap_roots = split_list(&value),
+                    "xaero-minimap-roots" => settings.maps.xaero_minimap_roots = split_list(&value),
+                    "xaero-worldmap-roots" => settings.maps.xaero_worldmap_roots = split_list(&value),
                     other => bail!("unknown setting '{other}'"),
                 }
                 settings.save()?;

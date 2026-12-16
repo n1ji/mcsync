@@ -1,12 +1,15 @@
 # mcsync
 
-Keep Minecraft modpacks, configs and worlds in sync across computers and across launchers.
+Keep Minecraft modpacks, configs, worlds and maps in sync across computers and across launchers.
 
 - **Packs** (mods, resource/shader packs, `config/`, `options.txt`) live in a git repo as a
   launcher-neutral manifest. The manifest is a superset of Modrinth's `.mrpack` index, so any
   pack directory zipped up is a valid `.mrpack`.
 - **Worlds** sync through a small self-hosted server (Docker) that stores versioned
   `tar.zst` snapshots and hands out a per-world lock, so two PCs never play the same world at once.
+- **Maps** (JourneyMap, plus Xaero's Minimap / World Map) sync per world or server, separately
+  from world saves, so maps of multiplayer servers sync too. No lock: tiles keep the newest copy,
+  waypoints from every device are combined.
 - **Cross-launcher**: export from one launcher, rebuild in another on a different PC.
 
 By n1ji. MIT licensed.
@@ -152,6 +155,32 @@ CurseForge-only mods.
 - **Auto mode** (Settings): also catches games started straight from a launcher for linked
   instances, locks their worlds and pushes on exit.
 
+- **Maps**: every JourneyMap / Xaero map folder of the instance with its sync state, a **Sync**
+  button per map and **Sync maps** for all of them. With Play or auto mode, maps are merged before
+  the game starts and again after it exits.
+
+### Map sync
+
+Map data lives in the instance, not in `saves/`, so it syncs as its own item per world or server
+(`journeymap/data/sp/<world>`, `journeymap/data/mp/<server>`, `xaero/minimap/<world>`,
+`xaero/world-map/<world>`, and the older `XaeroWaypoints/` and `XaeroWorldMap/`). Two PCs can
+explore different areas at the same time, so instead of a lock it merges file by file:
+
+- **Tiles and other map files**: the newer copy (by modification time) wins.
+- **Waypoints**: the waypoints of both sides are combined and deduplicated by name + position.
+  JourneyMap JSON waypoint files and Xaero's `waypoint:` text files are understood. A waypoint file
+  in a format mcsync doesn't recognise keeps the newer copy and is reported.
+- **Nothing is deleted**: a file or waypoint removed on one PC comes back from the other.
+- **Backups**: before a merge overwrites any local file, the old copies are saved to
+  `map-backups/<map id>/<time>.tar.zst` in the mcsync data folder (last 10 kept). Restore by
+  extracting the archive into the map folder.
+- Close Minecraft before syncing by hand; the map mod would otherwise overwrite merged files.
+
+The folder names above were taken from the mods' usual layout, not checked on a real install,
+and they change between mod versions. If your maps aren't listed, check where your version writes
+them and set the folders in **Settings → Map sync** (or `mcsync config set journeymap-roots
+journeymap/data`, comma-separated, relative to the instance's game folder).
+
 ### Conflicts
 
 Each local world remembers the server version it came from. If the server moved on *and* your
@@ -174,7 +203,11 @@ mcsync repo pull | push | status
 mcsync worlds
 mcsync pull-world --launcher prism --instance "Valhelsia 6" --world "New World" --lock
 mcsync push-world --launcher prism --instance "Valhelsia 6" --world "New World" [--resolve keep-local|keep-server]
+mcsync maps     --launcher prism --instance "Valhelsia 6"     list map folders + maps on the server
+mcsync sync-maps --launcher prism --instance "Valhelsia 6" [--item "New World"]
 mcsync config set server-url https://mcsync.example.com
+mcsync config set map-sync true|false
+mcsync config set journeymap-roots journeymap/data      (also xaero-minimap-roots, xaero-worldmap-roots)
 mcsync config secret device-token               reads the token from stdin
 ```
 
@@ -221,3 +254,9 @@ All `/v1` routes need `Authorization: Bearer <device token>`.
 | DELETE | `/v1/worlds/{id}/lock` | Release |
 | PUT | `/v1/worlds/{id}/snapshot?base_version=N[&force=true]` | Upload `tar.zst` (lock holder only; 409 `conflict` if N is stale) |
 | GET | `/v1/worlds/{id}/snapshot[?version=N]` | Download (`x-world-version`, `x-sha256` headers) |
+| GET | `/v1/maps` | All maps (revision, file count, size) |
+| GET | `/v1/maps/{id}[?revision=N]` | Manifest: path -> sha256, size, mtime |
+| POST | `/v1/maps/{id}/missing` | `{"shas": [...]}` -> which blobs the server lacks |
+| POST | `/v1/maps/{id}/blobs` | Upload a tar of blobs named by sha256 (hash-checked, 96 MiB max) |
+| POST | `/v1/maps/{id}/fetch` | `{"shas": [...]}` -> tar of those blobs |
+| PUT | `/v1/maps/{id}/manifest?base_revision=N` | Commit a manifest (409 `conflict` if N is stale, 409 `missing_blobs` if a blob isn't uploaded) |

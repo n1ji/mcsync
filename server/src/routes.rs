@@ -55,9 +55,9 @@ impl From<anyhow::Error> for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub(crate) type ApiResult<T> = Result<T, ApiError>;
 
-fn check_id(id: &str) -> ApiResult<()> {
+pub(crate) fn check_id(id: &str) -> ApiResult<()> {
     if valid_world_id(id) {
         Ok(())
     } else {
@@ -79,6 +79,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/worlds/{id}/heartbeat", post(lock))
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
         .merge(snapshot)
+        .merge(crate::maps::router())
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -206,7 +207,7 @@ fn lock_required(holder: Option<String>) -> ApiError {
     }
 }
 
-fn conflict(server: u64, base: u64) -> ApiError {
+pub(crate) fn conflict(server: u64, base: u64) -> ApiError {
     ApiError::with(
         StatusCode::CONFLICT,
         json!({ "error": "conflict", "server_version": server, "base_version": base }),
