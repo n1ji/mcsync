@@ -27,6 +27,16 @@ pub struct WorldRow {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct MapRow {
+    pub id: String,
+    pub revision: u64,
+    pub files: u64,
+    pub size: u64,
+    pub updated_at: i64,
+    pub updated_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DeviceRow {
     pub name: String,
     pub created_at: i64,
@@ -69,6 +79,22 @@ CREATE TABLE IF NOT EXISTS snapshots (
     created_at INTEGER NOT NULL,
     device TEXT NOT NULL,
     PRIMARY KEY (world_id, version)
+);
+CREATE TABLE IF NOT EXISTS maps (
+    id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    files INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT
+);
+CREATE TABLE IF NOT EXISTS map_revisions (
+    map_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    manifest TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    PRIMARY KEY (map_id, revision)
 );
 CREATE TABLE IF NOT EXISTS locks (
     world_id TEXT PRIMARY KEY,
@@ -316,5 +342,85 @@ impl Db {
         };
         tx.commit()?;
         Ok(CommitResult::Committed { version, pruned })
+    }
+
+    // ---- maps ----
+
+    pub fn list_maps(&self) -> anyhow::Result<Vec<MapRow>> {
+        let conn = self.conn();
+        let mut stmt =
+            conn.prepare("SELECT id, revision, files, size, updated_at, updated_by FROM maps ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MapRow {
+                    id: r.get(0)?,
+                    revision: r.get::<_, i64>(1)? as u64,
+                    files: r.get::<_, i64>(2)? as u64,
+                    size: r.get::<_, i64>(3)? as u64,
+                    updated_at: r.get(4)?,
+                    updated_by: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// (revision, manifest JSON) of the latest or a given kept revision.
+    pub fn map_manifest(&self, id: &str, revision: Option<u64>) -> anyhow::Result<Option<(u64, String)>> {
+        let sql = "SELECT revision, manifest FROM map_revisions WHERE map_id = ?1 AND (?2 IS NULL OR revision = ?2)
+                   ORDER BY revision DESC LIMIT 1";
+        Ok(self
+            .conn()
+            .query_row(sql, params![id, revision.map(|v| v as i64)], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))
+            .optional()?)
+    }
+
+    pub fn kept_map_manifests(&self, id: &str) -> anyhow::Result<Vec<String>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT manifest FROM map_revisions WHERE map_id = ?1")?;
+        let rows = stmt.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Record a new manifest if `base` is the current revision. Returns the
+    /// new revision, or Err(current) on a stale base.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_map(
+        &self,
+        id: &str,
+        device: &str,
+        base: u64,
+        manifest: &str,
+        files: u64,
+        size: u64,
+        keep: u64,
+    ) -> anyhow::Result<Result<u64, u64>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = crate::now();
+        let current: u64 = tx
+            .query_row("SELECT revision FROM maps WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(0) as u64;
+        if base != current {
+            return Ok(Err(current));
+        }
+        let rev = current + 1;
+        tx.execute(
+            "INSERT INTO map_revisions (map_id, revision, manifest, created_at, device) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, rev as i64, manifest, now, device],
+        )?;
+        tx.execute(
+            "INSERT INTO maps (id, revision, files, size, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, files = excluded.files,
+               size = excluded.size, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            params![id, rev as i64, files as i64, size as i64, now, device],
+        )?;
+        tx.execute(
+            "DELETE FROM map_revisions WHERE map_id = ?1 AND revision <= ?2",
+            params![id, rev as i64 - keep.max(1) as i64],
+        )?;
+        tx.commit()?;
+        Ok(Ok(rev))
     }
 }

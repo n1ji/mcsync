@@ -2,13 +2,16 @@
 //!
 //! Stores world snapshots (`tar.zst`) with a version counter, keeps the last
 //! N per world, and arbitrates a per-world lock so only one device plays a
-//! world at a time. Every `/v1` route needs a per-device bearer token.
+//! world at a time. Map data (JourneyMap / Xaero) is stored separately as
+//! content-addressed files with a versioned manifest and no lock. Every
+//! `/v1` route needs a per-device bearer token.
 //!
 //! Designed to sit behind a Cloudflare Tunnel: no LAN trust, strict request
 //! size limits, strict world id validation.
 
 mod auth;
 mod db;
+mod maps;
 mod routes;
 
 pub use auth::{generate_token, hash_token};
@@ -47,13 +50,16 @@ pub struct AppState {
     pub cfg: Config,
     pub db: Db,
     pub limiter: auth::FailureLimiter,
+    /// Serialises map commits with blob garbage collection.
+    pub maps_gate: std::sync::Mutex<()>,
 }
 
 pub fn app(cfg: Config) -> anyhow::Result<axum::Router> {
     std::fs::create_dir_all(cfg.data_dir.join("snapshots"))?;
     std::fs::create_dir_all(cfg.data_dir.join("tmp"))?;
+    std::fs::create_dir_all(cfg.data_dir.join("maps"))?;
     let db = Db::open(&cfg.data_dir.join("mcsync.db"))?;
-    let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default() });
+    let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default(), maps_gate: Default::default() });
     Ok(routes::router(state))
 }
 
