@@ -24,6 +24,9 @@ pub struct SyncState {
     /// instance key -> pack slug
     #[serde(default)]
     pub links: BTreeMap<String, String>,
+    /// map key (`<game_dir>|<map id>`) -> server revision of the last map sync
+    #[serde(default)]
+    pub maps: BTreeMap<String, u64>,
 }
 
 pub fn instance_key(inst: &Instance) -> String {
@@ -32,6 +35,10 @@ pub fn instance_key(inst: &Instance) -> String {
 
 pub fn world_key(game_dir: &Path, world: &str) -> String {
     format!("{}|{world}", game_dir.display())
+}
+
+pub fn map_key(game_dir: &Path, map_id: &str) -> String {
+    format!("{}|{map_id}", game_dir.display())
 }
 
 pub fn now() -> i64 {

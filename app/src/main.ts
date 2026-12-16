@@ -42,12 +42,34 @@ interface WorldView {
   status: WorldStatus;
 }
 
+type MapStatus = "synced" | "behind" | "local_only";
+
+interface MapView {
+  label: string;
+  name: string;
+  id: string;
+  server_revision: number | null;
+  last_synced: number | null;
+  status: MapStatus;
+}
+
+interface MapReport {
+  label: string;
+  revision: number;
+  downloaded: number;
+  uploaded: number;
+  merged: number;
+  unmerged: string[];
+  backups: string[];
+}
+
 interface Detail {
   pack: string;
   pack_exists: boolean;
   manual: string[];
   running: boolean;
   worlds: WorldView[];
+  maps: MapView[];
   server_error: string | null;
 }
 
@@ -86,6 +108,12 @@ interface Settings {
   export_dir: string;
   launchers: { prism: string[]; modrinth: string | null; curseforge: string | null };
   auto_mode: boolean;
+  maps: {
+    enabled: boolean;
+    journeymap_roots: string[];
+    xaero_minimap_roots: string[];
+    xaero_worldmap_roots: string[];
+  };
 }
 
 interface SettingsView {
@@ -204,6 +232,12 @@ const STATUS_TEXT: Record<WorldStatus, string> = {
   missing: "Missing",
 };
 
+const MAP_STATUS_TEXT: Record<MapStatus, string> = {
+  synced: "Synced",
+  behind: "Server newer",
+  local_only: "Not on server",
+};
+
 async function showDetail(key: string) {
   const inst = overview.instances.find((i) => i.key === key);
   if (!inst) return;
@@ -220,6 +254,7 @@ async function showDetail(key: string) {
     button("Export to pack repo", () => exportPack(key)),
     d.pack_exists ? button("Pull pack into instance", () => applyPack(key)) : null,
     d.pack_exists ? button("Move pack to launcher…", () => movePack(inst)) : null,
+    d.maps.length ? button("Sync maps", () => syncMaps(key)) : null,
   );
 
   const header = el(
@@ -271,12 +306,43 @@ async function showDetail(key: string) {
   }
   worlds.append(tbody);
 
+  const maps = el("table", { class: "worlds" });
+  maps.append(
+    el("thead", {}, el("tr", {}, ...["Map", "Status", "Last synced", "Server", ""].map((h) => el("th", { text: h })))),
+  );
+  const mbody = el("tbody");
+  for (const m of d.maps) {
+    mbody.append(
+      el(
+        "tr",
+        {},
+        el("td", { text: m.label, title: m.id }),
+        el("td", {}, el("span", { class: `status ${m.status}`, text: MAP_STATUS_TEXT[m.status] })),
+        el("td", { text: m.last_synced ? `r${m.last_synced}` : "-" }),
+        el("td", { text: m.server_revision ? `r${m.server_revision}` : "-" }),
+        el("td", { class: "row-actions" }, button("Sync", () => syncMaps(key, m.name))),
+      ),
+    );
+  }
+  if (d.maps.length === 0) {
+    mbody.append(
+      el("tr", {}, el("td", { class: "muted", text: "No JourneyMap or Xaero map data found in this instance." })),
+    );
+  }
+  maps.append(mbody);
+
   const parts: (Node | null)[] = [
     header,
     actions,
     d.server_error ? el("p", { class: "error-text", text: `Server: ${d.server_error}` }) : null,
     el("h3", { text: "Worlds" }),
     worlds,
+    el("h3", { text: "Maps" }),
+    el("p", {
+      class: "muted small",
+      text: "Map tiles keep the newest copy; waypoints from all devices are combined. Files are backed up before they are overwritten.",
+    }),
+    maps,
     d.manual.length
       ? el(
           "div",
@@ -294,6 +360,18 @@ async function showDetail(key: string) {
 }
 
 // ---------- actions ----------
+
+async function syncMaps(key: string, item?: string) {
+  const reports = await run("Sync maps", () => invoke<MapReport[]>("sync_maps", { key, item: item ?? null }));
+  if (!reports) return;
+  const moved = reports.reduce((n, r) => n + r.downloaded + r.uploaded + r.merged, 0);
+  const unmerged = reports.flatMap((r) => r.unmerged);
+  toast(
+    `Synced ${reports.length} map${reports.length === 1 ? "" : "s"}: ${moved} files moved or merged.` +
+      (unmerged.length ? ` ${unmerged.length} waypoint file(s) in an unknown format kept the newer copy.` : ""),
+  );
+  await showDetail(key);
+}
 
 async function exportPack(key: string) {
   const r = await run("Export", () =>
@@ -485,6 +563,11 @@ async function openSettings() {
   set("curseforge_dir", v.settings.launchers.curseforge ?? "");
   (f.elements.namedItem("prism_dirs") as HTMLTextAreaElement).value = v.settings.launchers.prism.join("\n");
   (f.elements.namedItem("auto_mode") as HTMLInputElement).checked = v.settings.auto_mode;
+  (f.elements.namedItem("maps_enabled") as HTMLInputElement).checked = v.settings.maps.enabled;
+  const area = (name: string) => f.elements.namedItem(name) as HTMLTextAreaElement;
+  area("journeymap_roots").value = v.settings.maps.journeymap_roots.join("\n");
+  area("xaero_minimap_roots").value = v.settings.maps.xaero_minimap_roots.join("\n");
+  area("xaero_worldmap_roots").value = v.settings.maps.xaero_worldmap_roots.join("\n");
   for (const name of ["device-token", "git-token", "curseforge-api-key"]) set(name, "");
   const states: Record<string, boolean> = {
     "device-token": v.device_token_set,
@@ -504,6 +587,11 @@ async function openSettings() {
 
   const get = (name: string) => (f.elements.namedItem(name) as HTMLInputElement).value.trim();
   const opt = (s: string) => (s === "" ? null : s);
+  const lines = (name: string) =>
+    (f.elements.namedItem(name) as HTMLTextAreaElement).value
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
   const next: Settings = {
     server_url: opt(get("server_url")),
     git_repo_url: opt(get("git_repo_url")),
@@ -518,6 +606,12 @@ async function openSettings() {
       curseforge: opt(get("curseforge_dir")),
     },
     auto_mode: (f.elements.namedItem("auto_mode") as HTMLInputElement).checked,
+    maps: {
+      enabled: (f.elements.namedItem("maps_enabled") as HTMLInputElement).checked,
+      journeymap_roots: lines("journeymap_roots"),
+      xaero_minimap_roots: lines("xaero_minimap_roots"),
+      xaero_worldmap_roots: lines("xaero_worldmap_roots"),
+    },
   };
   const ok = await run("Save settings", async () => {
     await invoke("save_settings", { new: next });

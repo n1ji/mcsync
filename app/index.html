@@ -63,7 +63,15 @@
           <label>CurseForge Instances dir <input name="curseforge_dir" type="text" /></label>
           <label>Export folder <input name="export_dir" type="text" /></label>
         </fieldset>
-        <label class="check"><input name="auto_mode" type="checkbox" /> Auto mode: lock and push worlds automatically when a linked instance runs</label>
+        <fieldset>
+          <legend>Map sync (JourneyMap, Xaero's)</legend>
+          <label class="check"><input name="maps_enabled" type="checkbox" /> Sync map data</label>
+          <p class="hint">Folders relative to the instance's game folder, one per line. Adjust them if your map mod version stores data elsewhere.</p>
+          <label>JourneyMap data folders (contain <code>sp/</code> and <code>mp/</code>) <textarea name="journeymap_roots" rows="2"></textarea></label>
+          <label>Xaero's Minimap folders <textarea name="xaero_minimap_roots" rows="2"></textarea></label>
+          <label>Xaero's World Map folders <textarea name="xaero_worldmap_roots" rows="2"></textarea></label>
+        </fieldset>
+        <label class="check"><input name="auto_mode" type="checkbox" /> Auto mode: lock and push worlds automatically when a linked instance runs, and sync maps before launch and after exit</label>
         <p class="hint">Secrets are stored in the OS keychain, never in the settings file.</p>
         <div class="dialog-actions">
           <button value="cancel" class="ghost" formnovalidate>Cancel</button>
