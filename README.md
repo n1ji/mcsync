@@ -69,6 +69,9 @@ Never synced through git: worlds, logs, crash reports, caches, screenshots, acco
 
 ## Setup
 
+In short: run the server at home, give each computer its own token, install the app on each
+computer and fill in Settings. You only do this once.
+
 ### 1. Deploy the world server
 
 On the home server (Docker + Compose):
@@ -124,9 +127,8 @@ docker compose exec mcsync mcsync-server issue-token --device mac
 Revoke a lost device with `mcsync-server revoke --device <name>`, and list devices with
 `mcsync-server list-devices`.
 
-In the app on each PC, open **Settings**: enter the server URL (`https://mcsync.example.com`)
-and paste that device's token, then click **Test connection**. Tokens and API keys are stored in
-the OS keychain (Windows Credential Manager / macOS Keychain), never in the settings file.
+Copy each token right away: it can't be shown again (issue a new one if you lose it). You'll
+paste it into the app in step 6.
 
 ### 4. Create the pack repo
 
@@ -137,27 +139,77 @@ fine-grained token entered as "Git token".
 Optional: a CurseForge API key (from console.curseforge.com) improves resolution of
 CurseForge-only mods.
 
+### 5. Install the app on each computer
+
+- **Windows**: run `mcsync_<version>_x64-setup.exe` (or the `.msi`) from a GitHub release once one is
+  published, or build it yourself with `cd app && npm ci && npx tauri build`; the installers end up in
+  `target/release/bundle/`.
+- **macOS**: build it on the Mac with the same commands (a Tauri app has to be built on the OS it
+  runs on); the `.dmg` / `.app` ends up in `target/release/bundle/`.
+
+### 6. Fill in Settings
+
+Open **Settings** in the app on each computer:
+
+| Setting | What to enter |
+| --- | --- |
+| Server URL | Your tunnel address, e.g. `https://mcsync.example.com` |
+| Device token | This computer's token from step 3, then click **Test connection** |
+| Pack repo URL | The repo from step 4 (plus a **Git token** if you use HTTPS and it's private) |
+| CurseForge API key | Optional, improves matching of CurseForge-only mods |
+| Launcher folders | Only if your launcher wasn't found, e.g. a portable or renamed PineconeMC install |
+| Map sync | On by default; change the folders only if your maps don't show up (see [Map sync](#map-sync)) |
+| Auto mode | Optional, see below |
+
+Tokens and API keys are stored in the OS keychain (Windows Credential Manager / macOS Keychain),
+never in the settings file.
+
 ---
 
 ## Using it
 
 ### Desktop app
 
-- **Export to pack repo**: hash mods, resolve them, copy configs, commit.
-- **Sync pack repo**: commit, pull, push.
-- **Pull pack into instance**: update an instance from the repo (replaced files are backed up).
-- **Move pack to launcher…**: build the pack in another launcher (Prism/PineconeMC get a ready
-  instance; Modrinth App/CurseForge get an import file, revealed in your file manager).
-- **Worlds**: per-world status (in sync / local changes / server newer / conflict) with Pull and Push.
-- **Play (auto sync)**: locks and pulls every world of the instance, waits for you to start the
-  game from your launcher, keeps the locks alive while the java process runs, then pushes and
-  unlocks when it exits.
-- **Auto mode** (Settings): also catches games started straight from a launcher for linked
-  instances, locks their worlds and pushes on exit.
+Pick an instance in the list on the left. Instances from every detected launcher show up there.
 
+**Playing: use Play (auto sync).** This is the button you'll use most:
+
+1. mcsync downloads the latest version of each of the instance's worlds and locks them, so your
+   other computer can't play them at the same time.
+2. It merges the instance's maps.
+3. You start Minecraft from your launcher as usual.
+4. When you quit, it uploads your worlds, merges the maps again and releases the locks.
+
+Locks stay alive while the game's java process runs and expire on their own if the app is
+closed, so a crash never blocks the other computer for long.
+
+**Auto mode** (Settings) does the same for linked instances even when you start the game straight
+from your launcher, without pressing Play.
+
+**Packs (mods and configs):**
+
+- **Export to pack repo**: hash the mods, look them up on Modrinth / CurseForge, copy configs,
+  commit. Do this on the computer where you set the pack up.
+- **Sync pack repo**: commit, pull and push, so the other computer gets your changes.
+- **Pull pack into instance**: update this instance from the repo (replaced files are backed up).
+- **Move pack to launcher…**: rebuild the pack in another launcher, e.g. open a PineconeMC pack in
+  the Modrinth App on your Mac. Prism/PineconeMC get a ready instance; Modrinth App/CurseForge get
+  an import file, revealed in your file manager.
+
+**Doing things by hand:**
+
+- **Worlds**: per-world status (in sync / local changes / server newer / conflict) with **Pull** and
+  **Push**.
 - **Maps**: every JourneyMap / Xaero map folder of the instance with its sync state, a **Sync**
-  button per map and **Sync maps** for all of them. With Play or auto mode, maps are merged before
-  the game starts and again after it exits.
+  button per map and **Sync maps** for all of them. Close Minecraft before syncing maps by hand.
+
+**A typical first run across two computers:**
+
+1. Computer A: **Export to pack repo**, then **Play** once so the worlds and maps reach the server.
+2. Computer B: **Sync pack repo**, then **Move pack to launcher…** (or **Pull pack into instance**
+   if the instance already exists), then **Play**.
+3. From then on, just use **Play** on whichever computer you're at, and **Sync pack repo** after
+   changing mods.
 
 ### Map sync
 
