@@ -49,6 +49,7 @@ pub struct LocalFile {
 /// Download cap when a manifest entry has no size.
 const MAX_UNSIZED_DOWNLOAD: u64 = 512 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct Resolver {
     http: reqwest::Client,
     modrinth_api: String,

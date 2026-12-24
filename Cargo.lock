@@ -2489,6 +2489,7 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "futures-util",
+ "git2",
  "hex",
  "mcsync-core",
  "rand 0.8.8",

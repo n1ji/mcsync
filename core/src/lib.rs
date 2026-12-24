@@ -14,6 +14,7 @@ pub mod maps;
 pub mod pack;
 pub mod packsync;
 pub mod pairing;
+pub mod play;
 pub mod process;
 pub mod resolve;
 pub mod scope;
@@ -22,3 +23,8 @@ pub mod sync;
 pub mod world;
 
 pub use error::{Error, Result};
+
+/// Run slow file work off the async threads.
+pub(crate) async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| Error::Invalid(e.to_string()))
+}

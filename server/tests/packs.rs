@@ -3,125 +3,16 @@
 
 mod common;
 
-use common::{ModHost, TestServer};
+use common::computer::{mods, put, read, remove, setup, touch, write_versions, Computer};
 use mcsync_core::client::{FileEntry, Store, SyncClient, Tree};
 use mcsync_core::files::{blob_tar, sha256_hex};
 use mcsync_core::launcher::curseforge::CurseForge;
 use mcsync_core::launcher::modrinth::ModrinthApp;
-use mcsync_core::launcher::prism::PrismLauncher;
 use mcsync_core::launcher::{Instance, Launcher};
 use mcsync_core::pack::pack_worlds;
-use mcsync_core::packsync::{accept_missing, mirror_dir, Choice, Installed, Outcome, PackSync, Pick, Report};
-use mcsync_core::resolve::Resolver;
-use mcsync_core::Result;
+use mcsync_core::packsync::{accept_missing, mirror_dir, Installed, Outcome, Pick};
 use std::io::Read;
-use std::path::{Path, PathBuf};
-
-/// One computer: a Prism-format launcher, an app data dir and a device token.
-struct Computer {
-    client: SyncClient,
-    resolver: Resolver,
-    data: PathBuf,
-    launcher: PrismLauncher,
-    slug: String,
-}
-
-impl Computer {
-    fn new(srv: &TestServer, host: &ModHost, tmp: &Path, n: usize) -> Self {
-        let home = tmp.join(format!("computer-{n}"));
-        std::fs::create_dir_all(home.join("PrismLauncher/instances")).unwrap();
-        Computer {
-            client: SyncClient::new(&srv.url, &srv.tokens[n]).unwrap(),
-            resolver: host.resolver(),
-            data: home.join("data"),
-            launcher: PrismLauncher::open(&home.join("PrismLauncher")).unwrap(),
-            slug: "my-pack".into(),
-        }
-    }
-
-    /// An instance called "My Pack" made by hand in the launcher.
-    fn make_instance(&self, mods: &[&str]) -> Instance {
-        let dir = self.launcher.instances_dir().join("My Pack");
-        std::fs::create_dir_all(dir.join("minecraft/mods")).unwrap();
-        std::fs::write(dir.join("instance.cfg"), "[General]\nname=My Pack\n").unwrap();
-        let inst = |mc: &str| write_versions(&dir, mc, "0.15.11");
-        inst("1.20.1");
-        let inst = self.launcher.read_instance("My Pack").unwrap();
-        for m in mods {
-            put(&inst, &format!("mods/{m}"), m);
-        }
-        inst
-    }
-
-    fn sync_engine(&self) -> PackSync<'_> {
-        PackSync { client: &self.client, resolver: &self.resolver, data_dir: &self.data, progress: &|_| {} }
-    }
-
-    async fn try_sync(&self, inst: &Instance, pick: Option<Pick>) -> Result<Outcome> {
-        // Read again, as the app does: versions may have changed.
-        let inst = self.launcher.read_instance(&inst.id).unwrap();
-        self.sync_engine().sync(&inst, &self.slug, &[], pick).await
-    }
-
-    async fn sync(&self, inst: &Instance) -> Report {
-        match self.try_sync(inst, None).await.unwrap() {
-            Outcome::Synced(r) => r,
-            Outcome::NeedsChoice(c) => panic!("unexpected question: {c:?}"),
-        }
-    }
-
-    async fn asks(&self, inst: &Instance) -> Choice {
-        match self.try_sync(inst, None).await.unwrap() {
-            Outcome::NeedsChoice(c) => c,
-            Outcome::Synced(r) => panic!("expected a question: {r:?}"),
-        }
-    }
-
-    async fn get(&self) -> (Instance, Report) {
-        match self.sync_engine().install(&self.slug, &self.launcher, &self.data).await.unwrap() {
-            Installed::Instance { instance, report } => (instance, report),
-            other => panic!("{other:?}"),
-        }
-    }
-}
-
-fn write_versions(dir: &Path, mc: &str, fabric: &str) {
-    let pack = serde_json::json!({ "formatVersion": 1, "components": [
-        { "uid": "net.minecraft", "version": mc },
-        { "uid": "net.fabricmc.fabric-loader", "version": fabric },
-    ]});
-    std::fs::write(dir.join("mmc-pack.json"), pack.to_string()).unwrap();
-}
-
-fn put(inst: &Instance, rel: &str, content: &str) {
-    let p = inst.game_dir.join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, content).unwrap();
-}
-
-/// Set a config's modification time (seconds since 1970).
-fn touch(inst: &Instance, rel: &str, secs: u64) {
-    let f = std::fs::File::options().write(true).open(inst.game_dir.join(rel)).unwrap();
-    f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
-}
-
-fn remove(inst: &Instance, rel: &str) {
-    std::fs::remove_file(inst.game_dir.join(rel)).unwrap();
-}
-
-fn read(inst: &Instance, rel: &str) -> String {
-    std::fs::read_to_string(inst.game_dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
-}
-
-fn mods(inst: &Instance) -> Vec<String> {
-    let mut v: Vec<String> = std::fs::read_dir(inst.game_dir.join("mods"))
-        .into_iter()
-        .flatten()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    v.sort();
-    v
-}
+use std::path::Path;
 
 /// Nothing half-finished may stay behind.
 fn no_leftovers(inst: &Instance) {
@@ -129,20 +20,6 @@ fn no_leftovers(inst: &Instance) {
         let name = e.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.starts_with(".mcsync-staging"), "{name}");
     }
-}
-
-async fn setup() -> (TestServer, ModHost, tempfile::TempDir) {
-    let host = ModHost::start().await;
-    for (project, name) in [
-        ("sodium", "sodium-1.jar"),
-        ("sodium", "sodium-2.jar"),
-        ("sodium", "sodium-3.jar"),
-        ("lithium", "lithium-1.jar"),
-        ("iris", "iris-1.jar"),
-    ] {
-        host.publish(project, name);
-    }
-    (common::start(|_| {}).await, host, tempfile::tempdir().unwrap())
 }
 
 #[tokio::test]

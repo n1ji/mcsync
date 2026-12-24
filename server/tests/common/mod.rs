@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod computer;
+
 use axum::extract::{Path as UrlPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};

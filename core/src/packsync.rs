@@ -16,6 +16,7 @@
 //! - The instance only changes once every download has succeeded, and goes
 //!   back to how it was if replacing a file fails half-way.
 
+use crate::blocking;
 use crate::client::{FileEntry, SetInfo, Store, SyncClient, Tree};
 use crate::error::{Error, IoContext, Result};
 use crate::files::{self, mtime_ms, now_ms, sha256_file, sha256_hex, write_into, write_json, HashCache};
@@ -26,7 +27,7 @@ use crate::pack::{self, Backup, WORLDS_FILE};
 use crate::resolve::{LocalFile, Resolver};
 use crate::scope::{self, HASHED_DIRS, MAX_OVERRIDE_FILE, OVERRIDE_ROOTS};
 use crate::state::instance_key;
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use sha1::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +90,45 @@ pub struct Report {
     pub skipped: Vec<String>,
     pub note: Option<String>,
     pub backup_dir: Option<PathBuf>,
+}
+
+impl Report {
+    /// What happened, in plain words. Missing files are not mentioned; they
+    /// are a question for the user.
+    pub fn notes(&self) -> Vec<String> {
+        let list = |paths: &[&String]| -> String {
+            let names: Vec<&str> = paths.iter().take(3).map(|p| p.rsplit('/').next().unwrap_or(p)).collect();
+            let more = paths.len() - names.len();
+            names.join(", ") + &if more > 0 { format!(" and {more} more") } else { String::new() }
+        };
+        let count = |paths: &[&String]| -> String {
+            let word = if paths.iter().all(|p| p.starts_with("mods/")) { "mod" } else { "file" };
+            format!("{} {word}{}", paths.len(), if paths.len() == 1 { "" } else { "s" })
+        };
+        let mut out = Vec::new();
+        let mut note = |prefix: &str, paths: &[&String], suffix: &str| {
+            if !paths.is_empty() {
+                out.push(format!("{prefix} {}{suffix}: {}.", count(paths), list(paths)));
+            }
+        };
+        let (mods, configs): (Vec<&String>, Vec<&String>) = self.overruled.iter().partition(|p| is_hashed_path(p));
+        note("Downloaded", &self.added.iter().collect::<Vec<_>>(), "");
+        note("Removed", &self.removed.iter().collect::<Vec<_>>(), " that is no longer in the pack");
+        note("Another computer updated the same mod first, so its version stays instead of", &mods, "");
+        note("Used newer settings from another computer for", &configs, "");
+        note("Too large to sync:", &self.skipped.iter().collect::<Vec<_>>(), "");
+        if self.configs > 0 {
+            out.push(format!("Updated {} settings file{}.", self.configs, if self.configs == 1 { "" } else { "s" }));
+        }
+        if self.uploaded {
+            out.push("Sent your mods and settings to the server.".into());
+        }
+        if self.backup_dir.is_some() {
+            out.push(format!("Replaced files are in {} in the instance folder.", pack::BACKUP_DIR));
+        }
+        out.extend(self.note.clone());
+        out
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -520,11 +560,11 @@ impl PackSync<'_> {
 
         let total = plan.download.len();
         let done = AtomicUsize::new(0);
-        let gone: Vec<String> = futures_util::stream::iter(plan.download.iter().map(|(f, _)| {
-            let dest = staging.path().join(&f.hashes.sha1);
+        let jobs: Vec<_> = plan.download.iter().map(|(f, _)| (f.clone(), staging.path().join(&f.hashes.sha1))).collect();
+        let gone: Vec<Option<String>> = futures_util::stream::iter(jobs.into_iter().map(|(f, dest)| {
             let done = &done;
             async move {
-                let gone = match self.resolver.download(f, &dest).await {
+                let gone = match self.resolver.download(&f, &dest).await {
                     Ok(()) => None,
                     Err(Error::Http(e)) if e.status().is_some_and(|s| matches!(s.as_u16(), 403 | 404 | 410)) => {
                         tracing::warn!("{} is no longer available: {e}", f.path);
@@ -535,11 +575,12 @@ impl PackSync<'_> {
                 (self.progress)(format!("Downloading mods: {} of {total}", done.fetch_add(1, Ordering::Relaxed) + 1));
                 Ok(gone)
             }
+            .boxed()
         }))
         .buffer_unordered(PARALLEL_DOWNLOADS)
-        .try_filter_map(|gone| async move { Ok(gone) })
         .try_collect()
         .await?;
+        let gone: Vec<String> = gone.into_iter().flatten().collect();
         plan.download.retain(|(f, _)| !gone.contains(&f.hashes.sha1));
         plan.absent.extend(gone);
 
@@ -640,6 +681,11 @@ impl PackSync<'_> {
     }
 }
 
+/// Server revision of the pack at the instance's last sync.
+pub fn synced_revision(data_dir: &Path, inst: &Instance) -> Option<u64> {
+    Some(Link::load(&Link::path(data_dir, inst)).revision).filter(|r| *r > 0)
+}
+
 /// Remember that the user wants to play without the files that are missing
 /// now.
 pub fn accept_missing(data_dir: &Path, inst: &Instance) -> Result<()> {
@@ -647,10 +693,6 @@ pub fn accept_missing(data_dir: &Path, inst: &Instance) -> Result<()> {
     let mut link = Link::load(&path);
     link.accepted = link.absent.clone();
     write_json(&path, &link)
-}
-
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| Error::Invalid(e.to_string()))
 }
 
 // ------------------------------------------------------------- reading disk

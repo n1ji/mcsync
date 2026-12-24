@@ -204,8 +204,9 @@ async fn push_snapshot(
     let id2 = id.clone();
     let tmp2 = tmp_path.clone();
     let device = d.name.clone();
+    let sha2 = sha.clone();
     let res = tokio::task::spawn_blocking(move || {
-        s2.db.commit_snapshot(&id2, &device, q.base_version, q.force, size, &sha, s2.cfg.keep_snapshots, |v| {
+        s2.db.commit_snapshot(&id2, &device, q.base_version, q.force, size, &sha2, s2.cfg.keep_snapshots, |v| {
             std::fs::rename(&tmp2, snapshot_path(&s2, &id2, v))
         })
     })
@@ -217,7 +218,7 @@ async fn push_snapshot(
             for v in pruned {
                 let _ = tokio::fs::remove_file(snapshot_path(&s, &id, v)).await;
             }
-            Ok(Json(json!({ "version": version })))
+            Ok(Json(json!({ "version": version, "sha256": sha })))
         }
         CommitResult::Conflict { server_version } => {
             let _ = tokio::fs::remove_file(&tmp_path).await;

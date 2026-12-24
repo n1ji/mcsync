@@ -4,6 +4,7 @@ use crate::error::{Error, IoContext, Result};
 use crate::resolve::{read_json, API_TIMEOUT, MAX_API_RESPONSE};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
@@ -19,6 +20,9 @@ pub struct WorldInfo {
     pub id: String,
     pub version: u64,
     pub size: u64,
+    /// Hash of the current snapshot.
+    #[serde(default)]
+    pub sha256: Option<String>,
     pub updated_at: i64,
     pub updated_by: Option<String>,
     pub lock: Option<LockInfo>,
@@ -26,9 +30,12 @@ pub struct WorldInfo {
     pub versions: Vec<u64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct PushResponse {
+/// One version of a world on the server.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Snapshot {
     pub version: u64,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 /// Which versioned file set on the server: map data or packs.
@@ -84,6 +91,7 @@ pub const MAX_BATCH: u64 = 2 * crate::files::BATCH_BYTES + 16 * 1024 * 1024;
 /// Largest world snapshot the client will download.
 pub const MAX_WORLD_DOWNLOAD: u64 = 16 * 1024 * 1024 * 1024;
 
+#[derive(Clone)]
 pub struct SyncClient {
     http: reqwest::Client,
     base: url::Url,
@@ -192,13 +200,9 @@ impl SyncClient {
         Ok(Some(read_json(Self::check(resp).await?, MAX_API_RESPONSE).await?))
     }
 
+    /// Take a world lock, or renew it (see [`crate::sync::Locks`]).
     pub async fn lock(&self, id: &str) -> Result<LockInfo> {
         let resp = self.http.post(self.world_url(id, "lock")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
-        read_json(Self::check(resp).await?, MAX_API_RESPONSE).await
-    }
-
-    pub async fn heartbeat(&self, id: &str) -> Result<LockInfo> {
-        let resp = self.http.post(self.world_url(id, "heartbeat")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
         read_json(Self::check(resp).await?, MAX_API_RESPONSE).await
     }
 
@@ -301,7 +305,7 @@ impl SyncClient {
 
     /// Upload a snapshot. `base` is the version the local copy came from;
     /// `force` overwrites a newer server version (the server keeps history).
-    pub async fn push(&self, id: &str, archive: &Path, base: Option<u64>, force: bool) -> Result<u64> {
+    pub async fn push(&self, id: &str, archive: &Path, base: Option<u64>, force: bool) -> Result<Snapshot> {
         let file = tokio::fs::File::open(archive).await.at(archive)?;
         let len = file.metadata().await.at(archive)?.len();
         let stream = tokio_util_stream(file);
@@ -322,28 +326,28 @@ impl SyncClient {
             .body(reqwest::Body::wrap_stream(stream))
             .send()
             .await?;
-        Ok(read_json::<PushResponse>(Self::check(resp).await?, MAX_API_RESPONSE).await?.version)
+        read_json(Self::check(resp).await?, MAX_API_RESPONSE).await
     }
 
     /// Download a snapshot (latest if `version` is None) to `out`.
-    pub async fn pull(&self, id: &str, version: Option<u64>, out: &Path) -> Result<u64> {
+    pub async fn pull(&self, id: &str, version: Option<u64>, out: &Path) -> Result<Snapshot> {
         let mut url = self.world_url(id, "snapshot");
         if let Some(v) = version {
             url.query_pairs_mut().append_pair("version", &v.to_string());
         }
         let resp = Self::check(self.http.get(url).bearer_auth(&self.token).send().await?).await?;
-        let v: u64 = resp
-            .headers()
-            .get("x-world-version")
-            .and_then(|h| h.to_str().ok())
+        let header = |name: &str| resp.headers().get(name).and_then(|h| h.to_str().ok()).map(str::to_string);
+        let version: u64 = header("x-world-version")
             .and_then(|s| s.parse().ok())
             .ok_or_else(|| Error::Invalid("server did not send x-world-version".into()))?;
+        let sha256 = header("x-sha256");
         let declared = resp.content_length().unwrap_or(MAX_WORLD_DOWNLOAD);
         if declared > MAX_WORLD_DOWNLOAD {
             return Err(Error::Invalid(format!("world snapshot larger than {MAX_WORLD_DOWNLOAD} bytes")));
         }
         let mut f = tokio::fs::File::create(out).await.at(out)?;
         let mut stream = resp.bytes_stream();
+        let mut hasher = sha2::Sha256::new();
         let mut written: u64 = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk?;
@@ -351,10 +355,14 @@ impl SyncClient {
             if written > declared {
                 return Err(Error::Invalid("world snapshot exceeded its declared size".into()));
             }
+            hasher.update(&chunk);
             f.write_all(&chunk).await.at(out)?;
         }
         f.flush().await.at(out)?;
-        Ok(v)
+        if sha256.as_ref().is_some_and(|want| *want != hex::encode(hasher.finalize())) {
+            return Err(Error::Invalid("the world arrived damaged; try again".into()));
+        }
+        Ok(Snapshot { version, sha256 })
     }
 }
 

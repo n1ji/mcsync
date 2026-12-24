@@ -6,7 +6,7 @@ pub mod curseforge;
 pub mod modrinth;
 pub mod prism;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::manifest::{CurseForgeRef, Loader, Manifest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -123,6 +123,15 @@ pub fn detect(overrides: &LauncherOverrides) -> Vec<Box<dyn Launcher>> {
         out.push(Box::new(c));
     }
     out
+}
+
+/// Find an instance by its [`crate::state::instance_key`].
+pub fn find_instance(overrides: &LauncherOverrides, key: &str) -> Result<Instance> {
+    detect(overrides)
+        .iter()
+        .flat_map(|l| l.list_instances().unwrap_or_default())
+        .find(|i| crate::state::instance_key(i) == key)
+        .ok_or_else(|| Error::NotFound("this instance. Was it renamed or deleted in the launcher?".into()))
 }
 
 /// True if `name` is a single plain folder name that stays inside whatever

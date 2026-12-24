@@ -16,7 +16,7 @@ pub enum Error {
     AlreadyExists(PathBuf),
     #[error("world conflict: server is at version {server}, local copy was based on {base:?}")]
     Conflict { server: u64, base: Option<u64> },
-    #[error("world is locked by device '{holder}'")]
+    #[error("in use on {holder}. Quit Minecraft there first; if that computer is off, try again in 2 minutes")]
     Locked { holder: String },
     #[error("{}", http_message(.0))]
     Http(#[from] reqwest::Error),

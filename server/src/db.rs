@@ -20,6 +20,9 @@ pub struct WorldRow {
     pub id: String,
     pub version: u64,
     pub size: u64,
+    /// Hash of the current snapshot, so a client can tell whether "version
+    /// 3" is the version 3 it knows.
+    pub sha256: Option<String>,
     pub updated_at: i64,
     pub updated_by: Option<String>,
     pub lock: Option<LockRow>,
@@ -275,7 +278,7 @@ impl Db {
         let now = crate::now();
         let row = conn
             .query_row(
-                "SELECT id, version, size, updated_at, updated_by FROM worlds WHERE id = ?1",
+                "SELECT id, version, size, updated_at, updated_by, sha256 FROM worlds WHERE id = ?1",
                 [id],
                 |r| {
                     Ok(WorldRow {
@@ -284,6 +287,7 @@ impl Db {
                         size: r.get::<_, i64>(2)? as u64,
                         updated_at: r.get(3)?,
                         updated_by: r.get(4)?,
+                        sha256: r.get(5)?,
                         lock: None,
                         versions: Vec::new(),
                     })
@@ -302,6 +306,7 @@ impl Db {
                 id: id.to_string(),
                 version: 0,
                 size: 0,
+                sha256: None,
                 updated_at: 0,
                 updated_by: None,
                 lock: Some(l),

@@ -1,9 +1,12 @@
-//! Manifest repo: commit / pull / push via libgit2.
+//! Optional backup of packs to a git repo, via libgit2. The sync server is
+//! the source; nothing is ever read back from the repo, so two computers
+//! that back up at the same time can't get into a merge conflict.
 //!
 //! Credentials, in order: SSH agent (ssh URLs), a token from the OS
 //! keychain (HTTPS), then git's own credential helper.
 
 use crate::error::{Error, Result};
+use crate::pack::{copy_tree, walk_pack_dir};
 use git2::{
     build::CheckoutBuilder, Cred, CredentialType, FetchOptions, IndexAddOption, PushOptions,
     RemoteCallbacks, Repository, Signature,
@@ -149,6 +152,9 @@ impl PackRepo {
             return Ok(PullResult::UpToDate);
         }
         if analysis.is_unborn() || analysis.is_fast_forward() {
+            // Before moving the branch, so that files deleted upstream go too.
+            let target = self.repo.find_commit(theirs.id())?;
+            self.repo.checkout_tree(target.as_object(), Some(CheckoutBuilder::default().force()))?;
             let refname = format!("refs/heads/{BRANCH}");
             match self.repo.find_reference(&refname) {
                 Ok(mut r) => {
@@ -159,7 +165,6 @@ impl PackRepo {
                 }
             }
             self.repo.set_head(&refname)?;
-            self.repo.checkout_head(Some(CheckoutBuilder::default().force()))?;
             return Ok(PullResult::FastForward);
         }
 
@@ -187,6 +192,23 @@ impl PackRepo {
         Ok(PullResult::Merged)
     }
 
+    /// Merge origin's branch by taking its files; ours stay in the history.
+    fn take_theirs(&self) -> Result<()> {
+        let theirs = self.repo.find_reference(&format!("refs/remotes/origin/{BRANCH}"))?.peel_to_commit()?;
+        let ours = self.repo.head()?.peel_to_commit()?;
+        self.repo.checkout_tree(theirs.as_object(), Some(CheckoutBuilder::default().force()))?;
+        let sig = self.signature()?;
+        self.repo.commit(Some("HEAD"), &sig, &sig, "mcsync: merge", &theirs.tree()?, &[&ours, &theirs])?;
+        Ok(())
+    }
+
+    /// True if origin has everything, as far as we know.
+    fn is_pushed(&self) -> bool {
+        let id = |name: &str| self.repo.refname_to_id(name).ok();
+        let ours = id(&format!("refs/heads/{BRANCH}"));
+        ours.is_some() && ours == id(&format!("refs/remotes/origin/{BRANCH}"))
+    }
+
     pub fn push(&self) -> Result<()> {
         let mut remote = self.repo.find_remote("origin")?;
         let mut po = PushOptions::new();
@@ -206,6 +228,47 @@ impl PackRepo {
         }
         Ok(())
     }
+}
+
+/// Copy a pack into the repo at `path`, commit it and push it to `url`.
+/// Returns false if the repo already had this state.
+pub fn backup_pack(path: &Path, url: &str, token: Option<String>, slug: &str, pack_dir: &Path) -> Result<bool> {
+    let repo = PackRepo::open_or_init(path, Some(url), token)?;
+    let dest = repo.packs_dir().join(slug);
+    repo.commit_all("mcsync: local changes")?;
+    if repo.is_pushed() && same_files(pack_dir, &dest)? {
+        return Ok(false);
+    }
+    let mut attempts = 0;
+    loop {
+        if let PullResult::Conflict { .. } = repo.pull()? {
+            repo.take_theirs()?;
+        }
+        if dest.exists() {
+            std::fs::remove_dir_all(&dest).map_err(|e| Error::Io { path: dest.clone(), source: e })?;
+        }
+        copy_tree(pack_dir, &dest)?;
+        repo.commit_all(&format!("mcsync: update {slug}"))?;
+        attempts += 1;
+        match repo.push() {
+            // Another computer pushed in between.
+            Err(_) if attempts < 3 => continue,
+            r => return r.map(|()| true),
+        }
+    }
+}
+
+fn same_files(a: &Path, b: &Path) -> Result<bool> {
+    let list = |dir: &Path| -> Result<Vec<(PathBuf, Vec<u8>)>> {
+        let mut out = Vec::new();
+        for e in walk_pack_dir(dir) {
+            let data = std::fs::read(e.path()).map_err(|s| Error::Io { path: e.path().into(), source: s })?;
+            out.push((e.path().strip_prefix(dir).expect("under dir").to_path_buf(), data));
+        }
+        out.sort();
+        Ok(out)
+    };
+    Ok(b.is_dir() && list(a)? == list(b)?)
 }
 
 fn init_repo(path: &Path) -> Result<Repository> {
@@ -290,5 +353,42 @@ mod tests {
         assert!(matches!(b.pull().unwrap(), PullResult::Conflict { .. }));
         assert_eq!(std::fs::read_to_string(b.packs_dir().join("p/modrinth.index.json")).unwrap(), "{\"v\":\"b\"}");
         assert!(!b.is_dirty().unwrap());
+    }
+
+    #[test]
+    fn backups_from_two_computers_never_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("remote.git");
+        Repository::init_bare(&bare).unwrap();
+        let url = bare.to_string_lossy().replace('\\', "/");
+        let pack = |name: &str, files: &[(&str, &str)]| {
+            let dir = tmp.path().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            for (rel, text) in files {
+                std::fs::create_dir_all(dir.join(rel).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(rel), text).unwrap();
+            }
+            dir
+        };
+        let run = |repo: &str, slug: &str, dir: &Path| backup_pack(&tmp.path().join(repo), &url, None, slug, dir).unwrap();
+
+        assert!(run("a", "p", &pack("p1", &[("index.json", "1"), ("overrides/old.txt", "x")])));
+        assert!(!run("a", "p", &tmp.path().join("p1")), "nothing new");
+        // Another computer, another state of the same pack, and a second pack.
+        assert!(run("b", "p", &pack("p2", &[("index.json", "2")])));
+        assert!(run("b", "q", &pack("q", &[("index.json", "q")])));
+        // The first one has not seen that yet and changed the same file.
+        assert!(run("a", "p", &pack("p3", &[("index.json", "3"), ("overrides/new.txt", "y")])));
+
+        // Commits that never got pushed, on both sides of the same file.
+        let b = PackRepo::open_or_init(&tmp.path().join("b"), Some(&url), None).unwrap();
+        std::fs::write(b.packs_dir().join("p/index.json"), "local only").unwrap();
+        b.commit_all("not pushed").unwrap();
+        assert!(run("b", "p", &tmp.path().join("p3")));
+
+        let c = PackRepo::open_or_init(&tmp.path().join("c"), Some(&url), None).unwrap();
+        assert!(same_files(&tmp.path().join("p3"), &c.packs_dir().join("p")).unwrap());
+        assert!(same_files(&tmp.path().join("q"), &c.packs_dir().join("q")).unwrap());
+        assert!(!run("a", "p", &tmp.path().join("p3")) || !run("a", "p", &tmp.path().join("p3")));
     }
 }
