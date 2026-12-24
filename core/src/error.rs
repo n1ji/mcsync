@@ -18,7 +18,7 @@ pub enum Error {
     Conflict { server: u64, base: Option<u64> },
     #[error("world is locked by device '{holder}'")]
     Locked { holder: String },
-    #[error("http error: {0}")]
+    #[error("{}", http_message(.0))]
     Http(#[from] reqwest::Error),
     #[error("server returned {status}: {body}")]
     Server { status: u16, body: String },
@@ -47,5 +47,18 @@ impl<T> IoContext<T> for std::io::Result<T> {
             path: path.into(),
             source,
         })
+    }
+}
+
+fn http_message(e: &reqwest::Error) -> String {
+    let host = e.url().and_then(|u| u.host_str()).unwrap_or("the server").to_string();
+    if e.is_timeout() {
+        format!("{host} took too long to answer")
+    } else if e.is_connect() {
+        format!("can't connect to {host}")
+    } else if let Some(status) = e.status() {
+        format!("{host} answered {status}")
+    } else {
+        format!("http error: {e}")
     }
 }

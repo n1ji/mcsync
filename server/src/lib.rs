@@ -1,20 +1,21 @@
-//! mcsync world server.
+//! mcsync server.
 //!
 //! Stores world snapshots (`tar.zst`) with a version counter, keeps the last
 //! N per world, and arbitrates a per-world lock so only one device plays a
-//! world at a time. Map data (JourneyMap / Xaero) is stored separately as
-//! content-addressed files with a versioned manifest and no lock. Every
-//! `/v1` route needs a per-device bearer token.
+//! world at a time. Packs (mod list, configs) and map data (JourneyMap /
+//! Xaero) are stored as content-addressed files with a versioned manifest
+//! and no lock. Every `/v1` route needs a per-device bearer token, except
+//! `/v1/pair`, which swaps a single-use pairing code for one.
 //!
 //! Designed to sit behind a Cloudflare Tunnel: no LAN trust, strict request
 //! size limits, strict world id validation.
 
 mod auth;
 mod db;
-mod maps;
+mod filesets;
 mod routes;
 
-pub use auth::{generate_token, hash_token};
+pub use auth::{generate_pairing_code, generate_token, hash_pairing_code, hash_token, valid_device_name};
 pub use db::Db;
 
 use std::path::PathBuf;
@@ -50,16 +51,16 @@ pub struct AppState {
     pub cfg: Config,
     pub db: Db,
     pub limiter: auth::FailureLimiter,
-    /// Serialises map commits with blob garbage collection.
-    pub maps_gate: std::sync::Mutex<()>,
+    /// Serialises map and pack commits with blob garbage collection.
+    pub sets_gate: std::sync::Mutex<()>,
 }
 
 pub fn app(cfg: Config) -> anyhow::Result<axum::Router> {
-    std::fs::create_dir_all(cfg.data_dir.join("snapshots"))?;
-    std::fs::create_dir_all(cfg.data_dir.join("tmp"))?;
-    std::fs::create_dir_all(cfg.data_dir.join("maps"))?;
+    for dir in ["snapshots", "tmp", "maps", "packs"] {
+        std::fs::create_dir_all(cfg.data_dir.join(dir))?;
+    }
     let db = Db::open(&cfg.data_dir.join("mcsync.db"))?;
-    let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default(), maps_gate: Default::default() });
+    let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default(), sets_gate: Default::default() });
     Ok(routes::router(state))
 }
 

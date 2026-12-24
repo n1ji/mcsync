@@ -1,28 +1,21 @@
-//! Export an instance to a pack directory, and build/update instances from
-//! a pack directory.
+//! Pack folders on disk: walking them, turning one into an import file for
+//! a launcher, the synced-worlds list, and backups of replaced files.
 //!
-//! Files in launcher instance folders are never deleted: anything that
-//! would be removed or overwritten is moved to
-//! `<game_dir>/.mcsync-backup/<timestamp>/` first.
+//! Files in launcher instance folders are never deleted: anything a sync
+//! removes or overwrites is moved to `<game_dir>/.mcsync-backup/<time>/`.
 
 use crate::error::{Error, IoContext, Result};
-use crate::hashing::{hash_file, sha1_file};
-use crate::launcher::{Instance, Launcher, LauncherKind, NewInstance, WriteOutcome};
-use crate::manifest::{Manifest, PackFile, INDEX_FILE, OVERRIDES_DIR};
-use crate::resolve::{is_allowed_download, LocalFile, Resolver};
-use crate::scope::{self, HASHED_DIRS, MAX_OVERRIDE_FILE, OVERRIDE_ROOTS};
-use serde::Serialize;
-use sha2::Digest;
+use crate::launcher::{Launcher, LauncherKind, NewInstance, WriteOutcome};
+use crate::manifest::{Manifest, OVERRIDES_DIR};
+use crate::resolve::Resolver;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 pub const BACKUP_DIR: &str = ".mcsync-backup";
-/// Download cap when a manifest entry has no size.
-const MAX_UNSIZED_DOWNLOAD: u64 = 512 * 1024 * 1024;
 
-/// Walk a directory that came from the pack repo without following
-/// symlinks, including a symlinked root.
-pub(crate) fn walk_repo_dir(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+/// Walk a pack folder without following symlinks, including a symlinked
+/// root.
+pub(crate) fn walk_pack_dir(root: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
     let is_link = std::fs::symlink_metadata(root).map(|m| m.file_type().is_symlink()).unwrap_or(true);
     let walker = if is_link {
         tracing::warn!("ignoring symlinked directory {}", root.display());
@@ -33,154 +26,7 @@ pub(crate) fn walk_repo_dir(root: &Path) -> impl Iterator<Item = walkdir::DirEnt
     walker.into_iter().flatten().filter_map(|e| e.ok()).filter(|e| e.file_type().is_file())
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct ExportReport {
-    pub pack_dir: PathBuf,
-    pub files: usize,
-    pub overrides: usize,
-    /// Mods with no automatic download source.
-    pub manual: Vec<String>,
-    /// Files skipped (too large / unreadable).
-    pub skipped: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ApplyReport {
-    pub downloaded: Vec<String>,
-    pub overrides_written: usize,
-    /// Files moved to the backup folder (stale or replaced).
-    pub backed_up: Vec<String>,
-    /// Manual files missing from the instance.
-    pub manual_missing: Vec<String>,
-    pub backup_dir: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct InstallReport {
-    pub outcome: WriteOutcome,
-    pub apply: Option<ApplyReport>,
-    pub manual: Vec<String>,
-}
-
-fn rel_string(rel: &Path) -> String {
-    rel.to_string_lossy().replace('\\', "/")
-}
-
-/// Files in `mods/`, `resourcepacks/`, `shaderpacks/` (top level only;
-/// disabled mods are skipped).
-fn hashed_candidates(game_dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for dir in HASHED_DIRS {
-        let Ok(entries) = std::fs::read_dir(game_dir.join(dir)) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if p.is_file() && (name.ends_with(".jar") || name.ends_with(".zip")) {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-/// Export `inst` into `pack_dir` (manifest + overrides). Overwrites the
-/// pack directory's previous contents; it is owned by mcsync.
-pub async fn export_instance(inst: &Instance, pack_dir: &Path, resolver: &Resolver) -> Result<ExportReport> {
-    let mc = inst
-        .mc_version
-        .clone()
-        .ok_or_else(|| Error::Invalid(format!("instance '{}' has no known Minecraft version", inst.name)))?;
-    let game = &inst.game_dir;
-    let mut skipped = Vec::new();
-
-    let mut locals = Vec::new();
-    for path in hashed_candidates(game) {
-        let rel = rel_string(path.strip_prefix(game).expect("under game dir"));
-        match hash_file(&path) {
-            Ok(hashes) => locals.push(LocalFile { rel_path: rel, hashes }),
-            Err(e) => skipped.push(format!("{rel}: {e}")),
-        }
-    }
-    let resolved = resolver.resolve(&locals, &inst.hints).await?;
-
-    let previous = Manifest::load(pack_dir).ok();
-    let mut manifest = Manifest::new(&inst.name, &mc, &inst.loader);
-    let overrides_dir = pack_dir.join(OVERRIDES_DIR);
-    if overrides_dir.exists() {
-        std::fs::remove_dir_all(&overrides_dir).at(&overrides_dir)?;
-    }
-    std::fs::create_dir_all(&overrides_dir).at(&overrides_dir)?;
-
-    let mut overrides = 0;
-    let mut manual = Vec::new();
-    for entry in resolved {
-        let is_mod = entry.path.starts_with("mods/");
-        if entry.manual && !is_mod {
-            // Unresolvable resource/shader pack: ship the file itself.
-            if entry.file_size <= MAX_OVERRIDE_FILE {
-                copy_into(&game.join(&entry.path), &overrides_dir.join(&entry.path))?;
-                overrides += 1;
-            } else {
-                skipped.push(format!("{} (too large for overrides)", entry.path));
-            }
-            continue;
-        }
-        if entry.manual {
-            manual.push(entry.path.clone());
-        }
-        manifest.files.push(entry);
-    }
-
-    for root in OVERRIDE_ROOTS {
-        let src = game.join(root);
-        if !src.exists() {
-            continue;
-        }
-        for e in WalkDir::new(&src).into_iter().filter_map(|e| e.ok()) {
-            if !e.file_type().is_file() {
-                continue;
-            }
-            let rel = e.path().strip_prefix(game).expect("under game dir");
-            if !scope::is_syncable(rel) {
-                continue;
-            }
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-            if size > MAX_OVERRIDE_FILE {
-                skipped.push(format!("{} (too large)", rel_string(rel)));
-                continue;
-            }
-            copy_into(e.path(), &overrides_dir.join(rel))?;
-            overrides += 1;
-        }
-    }
-
-    // Bump the pack version when content changed.
-    manifest.version_id = match previous {
-        Some(prev) => {
-            let mut sorted = manifest.files.clone();
-            sorted.sort_by(|a, b| a.path.cmp(&b.path));
-            let n: u64 = prev.version_id.parse().unwrap_or(0);
-            if prev.files == sorted && prev.dependencies == manifest.dependencies {
-                prev.version_id
-            } else {
-                (n + 1).to_string()
-            }
-        }
-        None => "1".into(),
-    };
-    manifest.save(pack_dir)?;
-
-    Ok(ExportReport {
-        pack_dir: pack_dir.to_path_buf(),
-        files: manifest.files.len(),
-        overrides,
-        manual,
-        skipped,
-    })
-}
-
-fn copy_into(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_into(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).at(parent)?;
     }
@@ -188,207 +34,111 @@ fn copy_into(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn backup_stamp() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
-}
-
-struct Backup {
-    dir: PathBuf,
-    moved: Vec<String>,
-    created: bool,
-}
-
-impl Backup {
-    fn new(game_dir: &Path) -> Self {
-        Backup { dir: game_dir.join(BACKUP_DIR).join(backup_stamp()), moved: Vec::new(), created: false }
-    }
-
-    fn stash(&mut self, game_dir: &Path, rel: &str) -> Result<()> {
-        let src = game_dir.join(rel);
-        if !src.exists() {
-            return Ok(());
-        }
-        let dst = self.dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).at(parent)?;
-        }
-        self.created = true;
-        std::fs::rename(&src, &dst).at(&src)?;
-        self.moved.push(rel.to_string());
-        Ok(())
-    }
-}
-
-/// Download one manifest file to `dest`, verifying size and hashes.
-pub async fn download_verified(http: &reqwest::Client, file: &PackFile, dest: &Path) -> Result<()> {
-    let mut last_err = None;
-    for url in file.downloads.iter().filter(|u| is_allowed_download(u)) {
-        match fetch(http, url, file).await {
-            Ok(bytes) => {
-                if let Some(parent) = dest.parent() {
-                    std::fs::create_dir_all(parent).at(parent)?;
-                }
-                let tmp = dest.with_extension("mcsync-part");
-                std::fs::write(&tmp, &bytes).at(&tmp)?;
-                std::fs::rename(&tmp, dest).at(dest)?;
-                return Ok(());
-            }
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err.unwrap_or_else(|| Error::Invalid(format!("no allowed download for {}", file.path))))
-}
-
-async fn fetch(http: &reqwest::Client, url: &str, file: &PackFile) -> Result<Vec<u8>> {
-    let resp = http
-        .get(url)
-        .timeout(std::time::Duration::from_secs(600))
-        .send()
-        .await?
-        .error_for_status()?;
-    // Never buffer more than the manifest says the file is.
-    let cap = if file.file_size == 0 { MAX_UNSIZED_DOWNLOAD } else { file.file_size };
-    let bytes = crate::resolve::read_limited(resp, cap).await?;
-    if file.file_size != 0 && bytes.len() as u64 != file.file_size {
-        return Err(Error::Invalid(format!("{}: size mismatch from {url}", file.path)));
-    }
-    let sha1 = hex::encode(sha1::Sha1::digest(&bytes));
-    let sha512 = hex::encode(sha2::Sha512::digest(&bytes));
-    if (!file.hashes.sha1.is_empty() && sha1 != file.hashes.sha1)
-        || (!file.hashes.sha512.is_empty() && sha512 != file.hashes.sha512)
-    {
-        return Err(Error::Invalid(format!("{}: hash mismatch from {url}", file.path)));
-    }
-    Ok(bytes)
-}
-
-/// Bring an existing instance's game dir in line with a pack: download
-/// missing/changed files, move stale hashed files and replaced overrides to
-/// a backup folder, then copy overrides.
-pub async fn apply_pack(game_dir: &Path, pack_dir: &Path, http: &reqwest::Client) -> Result<ApplyReport> {
-    let manifest = Manifest::load(pack_dir)?;
-    std::fs::create_dir_all(game_dir).at(game_dir)?;
-    let mut backup = Backup::new(game_dir);
-    let mut downloaded = Vec::new();
-    let mut manual_missing = Vec::new();
-
-    let wanted: std::collections::HashSet<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
-    let override_root = pack_dir.join(OVERRIDES_DIR);
-
-    // Stale hashed files (not in the manifest and not shipped as overrides).
-    for path in hashed_candidates(game_dir) {
-        let rel = rel_string(path.strip_prefix(game_dir).expect("under game dir"));
-        if !wanted.contains(rel.as_str()) && !override_root.join(&rel).is_file() {
-            backup.stash(game_dir, &rel)?;
-        }
-    }
-
-    for f in &manifest.files {
-        let dest = game_dir.join(&f.path);
-        if dest.is_file() && sha1_file(&dest)? == f.hashes.sha1 {
-            continue;
-        }
-        if f.manual {
-            manual_missing.push(f.path.clone());
-            continue;
-        }
-        backup.stash(game_dir, &f.path)?;
-        download_verified(http, f, &dest).await?;
-        downloaded.push(f.path.clone());
-    }
-
-    let mut overrides_written = 0;
-    if override_root.is_dir() {
-        for e in walk_repo_dir(&override_root) {
-            let rel = rel_string(e.path().strip_prefix(&override_root).expect("under overrides"));
-            if !scope::is_safe_relative(&rel) {
-                tracing::warn!("ignoring unsafe override path {rel}");
-                continue;
-            }
-            let dest = game_dir.join(&rel);
-            if dest.is_file() {
-                if sha1_file(&dest)? == sha1_file(e.path())? {
-                    continue;
-                }
-                backup.stash(game_dir, &rel)?;
-            }
-            copy_into(e.path(), &dest)?;
-            overrides_written += 1;
-        }
-    }
-
-    Ok(ApplyReport {
-        downloaded,
-        overrides_written,
-        backup_dir: backup.created.then(|| backup.dir.clone()),
-        backed_up: backup.moved,
-        manual_missing,
-    })
-}
-
-/// Build a new instance in `launcher` from a pack directory.
-pub async fn install_pack(
-    pack_dir: &Path,
-    launcher: &dyn Launcher,
-    name: &str,
-    export_dir: &Path,
-    http: &reqwest::Client,
-) -> Result<InstallReport> {
-    let manifest = Manifest::load(pack_dir)?;
-    let manual: Vec<String> = manifest.manual_files().map(|f| f.path.clone()).collect();
-
-    match launcher.kind() {
-        LauncherKind::Prism => {
-            let outcome = launcher.write_instance(&NewInstance { name, manifest: &manifest, pack_dir, export_dir })?;
-            let apply = match &outcome {
-                WriteOutcome::Created(inst) => Some(apply_pack(&inst.game_dir, pack_dir, http).await?),
-                WriteOutcome::ImportFile { .. } => None,
-            };
-            Ok(InstallReport { outcome, apply, manual })
-        }
-        LauncherKind::Modrinth => {
-            let outcome = launcher.write_instance(&NewInstance { name, manifest: &manifest, pack_dir, export_dir })?;
-            Ok(InstallReport { outcome, apply: None, manual })
-        }
-        LauncherKind::CurseForge => {
-            // Stage a copy of the pack and download files CurseForge can't
-            // reference by ID into its overrides.
-            let staging = tempfile::tempdir().at(std::env::temp_dir())?;
-            copy_tree(pack_dir, staging.path())?;
-            for f in manifest.files.iter().filter(|f| f.curseforge.is_none() && !f.manual) {
-                let dest = staging.path().join(OVERRIDES_DIR).join(&f.path);
-                download_verified(http, f, &dest).await?;
-            }
-            let outcome = launcher.write_instance(&NewInstance {
-                name,
-                manifest: &manifest,
-                pack_dir: staging.path(),
-                export_dir,
-            })?;
-            Ok(InstallReport { outcome, apply: None, manual })
-        }
-    }
-}
-
-fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
-    for e in walk_repo_dir(src) {
+pub(crate) fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    for e in walk_pack_dir(src) {
         let rel = e.path().strip_prefix(src).expect("under src");
         copy_into(e.path(), &dst.join(rel))?;
     }
     Ok(())
 }
 
-/// True if a directory looks like a pack directory.
-pub fn is_pack_dir(dir: &Path) -> bool {
-    dir.join(INDEX_FILE).is_file()
+/// Rename, or copy and remove when source and target are on different
+/// drives (a symlinked `mods` folder, for example).
+pub(crate) fn move_file(src: &Path, dst: &Path) -> Result<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).at(parent)?;
+    }
+    match std::fs::rename(src, dst) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let mtime = std::fs::metadata(src).and_then(|m| m.modified()).at(src)?;
+            std::fs::copy(src, dst).at(dst)?;
+            std::fs::File::options().write(true).open(dst).and_then(|f| f.set_modified(mtime)).at(dst)?;
+            std::fs::remove_file(src).at(src)
+        }
+        r => r.at(src),
+    }
 }
 
-/// `worlds.json` in a pack dir lists world folder names that are synced
-/// through the server, so a fresh device knows what to pull.
+/// Files moved out of the way during one sync.
+pub(crate) struct Backup {
+    dir: PathBuf,
+    moved: Vec<String>,
+}
+
+impl Backup {
+    pub fn new(game_dir: &Path) -> Self {
+        let root = game_dir.join(BACKUP_DIR);
+        let stamp = crate::state::now();
+        let mut dir = root.join(stamp.to_string());
+        let mut n = 2;
+        while dir.exists() {
+            dir = root.join(format!("{stamp}-{n}"));
+            n += 1;
+        }
+        Backup { dir, moved: Vec::new() }
+    }
+
+    /// Move `rel` into the backup, if it exists.
+    pub fn stash(&mut self, game_dir: &Path, rel: &str) -> Result<()> {
+        let src = game_dir.join(rel);
+        if std::fs::symlink_metadata(&src).is_err() {
+            return Ok(());
+        }
+        move_file(&src, &self.dir.join(rel))?;
+        self.moved.push(rel.to_string());
+        Ok(())
+    }
+
+    /// Put everything back. Best effort: what can't be moved stays in the
+    /// backup folder.
+    pub fn restore(self, game_dir: &Path) {
+        for rel in self.moved.iter().rev() {
+            if let Err(e) = move_file(&self.dir.join(rel), &game_dir.join(rel)) {
+                tracing::error!("could not restore {rel} from {}: {e}", self.dir.display());
+            }
+        }
+        // Only succeeds if nothing is left in there.
+        for e in WalkDir::new(&self.dir).contents_first(true).into_iter().flatten() {
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+
+    /// The backup folder, if anything was moved there.
+    pub fn dir(&self) -> Option<PathBuf> {
+        (!self.moved.is_empty()).then(|| self.dir.clone())
+    }
+}
+
+/// Turn a pack folder into a file that the Modrinth App or CurseForge can
+/// import. Returns the file.
+pub async fn write_import_file(
+    pack_dir: &Path,
+    launcher: &dyn Launcher,
+    export_dir: &Path,
+    resolver: &Resolver,
+) -> Result<PathBuf> {
+    let manifest = Manifest::load(pack_dir)?;
+    let name = manifest.name.as_str();
+    let outcome = if launcher.kind() == LauncherKind::CurseForge {
+        // CurseForge fetches files by ID; everything else has to be inside
+        // the zip, so stage a copy of the pack and download those files.
+        let staging = tempfile::tempdir().at(std::env::temp_dir())?;
+        copy_tree(pack_dir, staging.path())?;
+        for f in manifest.files.iter().filter(|f| f.curseforge.is_none() && !f.manual) {
+            resolver.download(f, &staging.path().join(OVERRIDES_DIR).join(&f.path)).await?;
+        }
+        launcher.write_instance(&NewInstance { name, manifest: &manifest, pack_dir: staging.path(), export_dir })?
+    } else {
+        launcher.write_instance(&NewInstance { name, manifest: &manifest, pack_dir, export_dir })?
+    };
+    match outcome {
+        WriteOutcome::ImportFile { path } => Ok(path),
+        WriteOutcome::Created(_) => Err(Error::Invalid(format!("{} creates instances directly", launcher.label()))),
+    }
+}
+
+/// `worlds.json` in a pack lists the world folders that are synced through
+/// the server, so a fresh device knows what to pull.
 pub const WORLDS_FILE: &str = "worlds.json";
 
 pub fn pack_worlds(pack_dir: &Path) -> Vec<String> {
@@ -401,19 +151,35 @@ pub fn pack_worlds(pack_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Add a world name; returns true if the file changed.
-pub fn add_pack_world(pack_dir: &Path, world: &str) -> Result<bool> {
-    if !crate::launcher::is_safe_component(world) {
-        return Err(Error::Invalid(format!("bad world folder name {world:?}")));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_moves_and_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let g = tmp.path();
+        std::fs::create_dir_all(g.join("mods")).unwrap();
+        std::fs::write(g.join("mods/a.jar"), b"a").unwrap();
+        let mut b = Backup::new(g);
+        b.stash(g, "mods/missing.jar").unwrap();
+        assert_eq!(b.dir(), None);
+        b.stash(g, "mods/a.jar").unwrap();
+        assert!(!g.join("mods/a.jar").exists());
+        let dir = b.dir().unwrap();
+        assert_eq!(std::fs::read(dir.join("mods/a.jar")).unwrap(), b"a");
+        // A second backup in the same second gets its own folder.
+        assert_ne!(Backup::new(g).dir, dir);
+        b.restore(g);
+        assert_eq!(std::fs::read(g.join("mods/a.jar")).unwrap(), b"a");
+        assert!(!dir.exists());
     }
-    let mut names = pack_worlds(pack_dir);
-    if names.iter().any(|n| n == world) {
-        return Ok(false);
+
+    #[test]
+    fn worlds_list_drops_unsafe_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(pack_worlds(tmp.path()).is_empty());
+        std::fs::write(tmp.path().join(WORLDS_FILE), r#"["World", "../evil", "C:x"]"#).unwrap();
+        assert_eq!(pack_worlds(tmp.path()), ["World"]);
     }
-    names.push(world.to_string());
-    names.sort();
-    std::fs::create_dir_all(pack_dir).at(pack_dir)?;
-    let path = pack_dir.join(WORLDS_FILE);
-    std::fs::write(&path, serde_json::to_string_pretty(&names)? + "\n").at(&path)?;
-    Ok(true)
 }

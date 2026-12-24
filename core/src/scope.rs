@@ -1,9 +1,9 @@
-//! What part of a game directory is synced through the pack repo.
+//! What part of a game directory belongs to a pack.
 //!
 //! Mods, resource packs and shader packs are tracked by hash in the manifest.
 //! `config/`, `options.txt` (and resource/shader packs that cannot be resolved
 //! remotely) travel as overrides. Account/auth files, logs, crash reports,
-//! caches and worlds are never synced through git.
+//! caches and worlds are never part of a pack.
 
 use std::path::Path;
 
@@ -41,11 +41,11 @@ const DENY_FILES: &[&str] = &[
 
 const DENY_EXTENSIONS: &[&str] = &["log", "tmp", "lock", "bak"];
 
-/// Max size of a single override file; larger files are skipped so the git
-/// repo stays small.
+/// Max size of a single override file; larger files are skipped so packs
+/// stay small.
 pub const MAX_OVERRIDE_FILE: u64 = 10 * 1024 * 1024;
 
-/// Returns true if a game-dir relative path may be synced via the pack repo.
+/// Returns true if a game-dir relative path may be part of a pack.
 pub fn is_syncable(rel: &Path) -> bool {
     let mut comps = rel.components().map(|c| c.as_os_str().to_string_lossy());
     let Some(first) = comps.next() else {
@@ -88,6 +88,12 @@ pub fn is_safe_relative(rel: &str) -> bool {
         && is_syncable(p)
 }
 
+/// An override path that a pack may carry. Mods never travel as overrides:
+/// they are listed in the manifest with their hashes.
+pub fn is_override(rel: &str) -> bool {
+    crate::files::valid_path(rel) && is_safe_relative(rel) && !rel.starts_with("mods/")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,6 +110,16 @@ mod tests {
         assert!(!is_syncable(Path::new("config/mytoken.json")));
         assert!(!is_syncable(Path::new("crash-reports/a.txt")));
         assert!(!is_syncable(Path::new("accounts.json")));
+    }
+
+    #[test]
+    fn override_paths() {
+        for ok in ["config/a/b.json", "options.txt", "resourcepacks/My Pack.zip"] {
+            assert!(is_override(ok), "{ok}");
+        }
+        for bad in ["mods/a.jar", "Mods/a.jar", "config/../mods/a.jar", "config/x?.json", "config\\a", "saves/w/level.dat"] {
+            assert!(!is_override(bad), "{bad}");
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use crate::auth::Device;
+use crate::auth::{generate_token, hash_pairing_code, hash_token, valid_device_name, ClientKey, Device};
 use crate::db::{CommitResult, LockResult};
 use crate::{valid_world_id, AppState};
 use axum::body::Body;
@@ -72,6 +72,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(upload_limit));
     Router::new()
         .route("/health", get(|| async { "ok" }))
+        .route("/v1/pair", post(pair))
         .route("/v1/whoami", get(whoami))
         .route("/v1/worlds", get(list_worlds))
         .route("/v1/worlds/{id}", get(get_world))
@@ -79,7 +80,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/worlds/{id}/heartbeat", post(lock))
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
         .merge(snapshot)
-        .merge(crate::maps::router())
+        .merge(crate::filesets::router::<crate::filesets::Maps>())
+        .merge(crate::filesets::router::<crate::filesets::Packs>())
         .layer(SetResponseHeaderLayer::overriding(
             header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -87,6 +89,34 @@ pub fn router(state: Arc<AppState>) -> Router {
         .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .layer(tower_http::trace::TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[derive(Deserialize)]
+struct PairRequest {
+    code: String,
+    device: String,
+}
+
+/// Swap a pairing code for a device token. The only `/v1` route without a
+/// token. Like valid tokens, a valid code always gets through, so junk
+/// requests from a shared address can't block pairing; at about 59 bits a
+/// code can't be guessed before it expires.
+async fn pair(State(s): State<Arc<AppState>>, key: ClientKey, Json(req): Json<PairRequest>) -> ApiResult<Json<Value>> {
+    if !valid_device_name(&req.device) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_device_name"));
+    }
+    let token = generate_token();
+    match s.db.redeem_pairing(&hash_pairing_code(&req.code), &req.device, &hash_token(&token))? {
+        Some(device) => {
+            tracing::info!("paired device '{device}'");
+            Ok(Json(json!({ "device": device, "token": token })))
+        }
+        None if s.limiter.blocked(&key.0) => Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_failures")),
+        None => {
+            s.limiter.fail(&key.0);
+            Err(ApiError::new(StatusCode::UNAUTHORIZED, "invalid_code"))
+        }
+    }
 }
 
 async fn whoami(device: Device) -> Json<Value> {

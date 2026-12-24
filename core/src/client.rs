@@ -1,4 +1,4 @@
-//! HTTP client for the mcsync world server.
+//! HTTP client for the mcsync server.
 
 use crate::error::{Error, IoContext, Result};
 use crate::resolve::{read_json, API_TIMEOUT, MAX_API_RESPONSE};
@@ -31,27 +31,43 @@ pub struct PushResponse {
     pub version: u64,
 }
 
-/// One file of a synced map item.
+/// Which versioned file set on the server: map data or packs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Maps,
+    Packs,
+}
+
+impl Store {
+    fn segment(self) -> &'static str {
+        match self {
+            Store::Maps => "maps",
+            Store::Packs => "packs",
+        }
+    }
+}
+
+/// One file of a synced map or pack.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MapFile {
+pub struct FileEntry {
     pub sha256: String,
     pub size: u64,
     /// Modification time, ms since the Unix epoch.
     pub mtime: i64,
 }
 
-/// Path (relative to the map item, `/`-separated) -> file.
-pub type MapManifest = BTreeMap<String, MapFile>;
+/// Path (relative to the map or pack, `/`-separated) -> file.
+pub type Tree = BTreeMap<String, FileEntry>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MapState {
+pub struct TreeState {
     pub id: String,
     pub revision: u64,
-    pub files: MapManifest,
+    pub files: Tree,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct MapInfo {
+pub struct SetInfo {
     pub id: String,
     pub revision: u64,
     pub files: u64,
@@ -60,10 +76,10 @@ pub struct MapInfo {
     pub updated_by: Option<String>,
 }
 
-/// Largest map manifest the client accepts.
-pub const MAX_MAP_MANIFEST: u64 = 64 * 1024 * 1024;
+/// Largest file tree manifest the client accepts.
+pub const MAX_TREE: u64 = 64 * 1024 * 1024;
 /// Largest blob batch the client accepts.
-pub const MAX_MAP_BATCH: u64 = 2 * crate::maps::BATCH_BYTES + 16 * 1024 * 1024;
+pub const MAX_BATCH: u64 = 2 * crate::files::BATCH_BYTES + 16 * 1024 * 1024;
 
 /// Largest world snapshot the client will download.
 pub const MAX_WORLD_DOWNLOAD: u64 = 16 * 1024 * 1024 * 1024;
@@ -101,8 +117,8 @@ impl SyncClient {
         u
     }
 
-    fn map_url(&self, id: &str, suffix: &str) -> url::Url {
-        let mut u = self.url("v1/maps/");
+    fn set_url(&self, store: Store, id: &str, suffix: &str) -> url::Url {
+        let mut u = self.url(&format!("v1/{}/", store.segment()));
         u.path_segments_mut().expect("base url").pop_if_empty().push(id);
         if !suffix.is_empty() {
             u.path_segments_mut().expect("base url").push(suffix);
@@ -128,6 +144,19 @@ impl SyncClient {
                 "locked" => return Err(Error::Locked { holder: e.holder.unwrap_or_default() }),
                 "conflict" => {
                     return Err(Error::Conflict { server: e.server_version.unwrap_or(0), base: e.base_version })
+                }
+                "unauthorized" => {
+                    return Err(Error::Invalid(
+                        "The server doesn't know this computer. Paste a new pairing code in Settings.".into(),
+                    ))
+                }
+                "invalid_code" => {
+                    return Err(Error::Invalid(
+                        "This pairing code is wrong, already used or expired. Make a new one on the server.".into(),
+                    ))
+                }
+                "too_many_failures" => {
+                    return Err(Error::Invalid("Too many failed attempts. Wait 5 minutes and try again.".into()))
                 }
                 _ => {}
             }
@@ -179,29 +208,33 @@ impl SyncClient {
         Ok(())
     }
 
-    pub async fn list_maps(&self) -> Result<Vec<MapInfo>> {
-        let resp = self.http.get(self.url("v1/maps")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
+    /// Every map or pack on the server.
+    pub async fn list_sets(&self, store: Store) -> Result<Vec<SetInfo>> {
+        let url = self.url(&format!("v1/{}", store.segment()));
+        let resp = self.http.get(url).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
         read_json(Self::check(resp).await?, MAX_API_RESPONSE).await
     }
 
-    /// Current manifest of a map item, or None if the server has never seen it.
-    pub async fn map(&self, id: &str) -> Result<Option<MapState>> {
-        let resp = self.http.get(self.map_url(id, "")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
+    /// Current file tree of a map or pack, or None if the server has never
+    /// seen it.
+    pub async fn tree(&self, store: Store, id: &str) -> Result<Option<TreeState>> {
+        let resp =
+            self.http.get(self.set_url(store, id, "")).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        Ok(Some(read_json(Self::check(resp).await?, MAX_MAP_MANIFEST).await?))
+        Ok(Some(read_json(Self::check(resp).await?, MAX_TREE).await?))
     }
 
     /// Which of these blobs the server does not have.
-    pub async fn map_missing(&self, id: &str, shas: &[String]) -> Result<Vec<String>> {
+    pub async fn missing(&self, store: Store, id: &str, shas: &[String]) -> Result<Vec<String>> {
         #[derive(Deserialize)]
         struct Missing {
             missing: Vec<String>,
         }
         let resp = self
             .http
-            .post(self.map_url(id, "missing"))
+            .post(self.set_url(store, id, "missing"))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({ "shas": shas }))
             .timeout(API_TIMEOUT)
@@ -210,11 +243,11 @@ impl SyncClient {
         Ok(read_json::<Missing>(Self::check(resp).await?, MAX_API_RESPONSE).await?.missing)
     }
 
-    /// Upload a blob batch (see [`crate::maps::blob_tar`]).
-    pub async fn map_upload(&self, id: &str, tar: Vec<u8>) -> Result<()> {
+    /// Upload a blob batch (see [`crate::files::blob_tar`]).
+    pub async fn upload(&self, store: Store, id: &str, tar: Vec<u8>) -> Result<()> {
         let resp = self
             .http
-            .post(self.map_url(id, "blobs"))
+            .post(self.set_url(store, id, "blobs"))
             .bearer_auth(&self.token)
             .header(reqwest::header::CONTENT_TYPE, "application/x-tar")
             .body(tar)
@@ -225,27 +258,45 @@ impl SyncClient {
     }
 
     /// Download a blob batch as a tar.
-    pub async fn map_fetch(&self, id: &str, shas: &[String]) -> Result<Vec<u8>> {
+    pub async fn fetch(&self, store: Store, id: &str, shas: &[String]) -> Result<Vec<u8>> {
         let resp = self
             .http
-            .post(self.map_url(id, "fetch"))
+            .post(self.set_url(store, id, "fetch"))
             .bearer_auth(&self.token)
             .json(&serde_json::json!({ "shas": shas }))
             .send()
             .await?;
-        crate::resolve::read_limited(Self::check(resp).await?, MAX_MAP_BATCH).await
+        crate::resolve::read_limited(Self::check(resp).await?, MAX_BATCH).await
     }
 
-    /// Commit a new manifest on top of `base` (optimistic concurrency).
-    pub async fn map_commit(&self, id: &str, base: u64, files: &MapManifest) -> Result<u64> {
+    /// Commit a new file tree on top of `base` (optimistic concurrency).
+    pub async fn commit(&self, store: Store, id: &str, base: u64, files: &Tree) -> Result<u64> {
         #[derive(Deserialize)]
         struct Rev {
             revision: u64,
         }
-        let mut url = self.map_url(id, "manifest");
+        let mut url = self.set_url(store, id, "manifest");
         url.query_pairs_mut().append_pair("base_revision", &base.to_string());
         let resp = self.http.put(url).bearer_auth(&self.token).json(files).send().await?;
         Ok(read_json::<Rev>(Self::check(resp).await?, MAX_API_RESPONSE).await?.revision)
+    }
+
+    /// Swap a pairing code for a device token (see [`crate::pairing`]).
+    pub(crate) async fn redeem(&self, code: &str, device: &str) -> Result<(String, String)> {
+        #[derive(Deserialize)]
+        struct Paired {
+            device: String,
+            token: String,
+        }
+        let resp = self
+            .http
+            .post(self.url("v1/pair"))
+            .json(&serde_json::json!({ "code": code, "device": device }))
+            .timeout(API_TIMEOUT)
+            .send()
+            .await?;
+        let p: Paired = read_json(Self::check(resp).await?, MAX_API_RESPONSE).await?;
+        Ok((p.device, p.token))
     }
 
     /// Upload a snapshot. `base` is the version the local copy came from;

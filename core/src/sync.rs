@@ -145,7 +145,8 @@ pub async fn push_world(
     }
     let server_version = client.world(&w.id).await?.map(|i| i.version).unwrap_or(0);
     let st = state.worlds.get(&w.key()).cloned();
-    let base = st.as_ref().and_then(|s| s.base_version);
+    // A new or reset server has nothing this copy could be based on.
+    let base = st.as_ref().and_then(|s| s.base_version).filter(|_| server_version > 0);
     let changed = local_changed(w, st.as_ref())?;
 
     let mut force = false;

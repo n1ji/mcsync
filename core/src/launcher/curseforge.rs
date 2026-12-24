@@ -226,7 +226,7 @@ impl Launcher for CurseForge {
 
         let overrides = spec.pack_dir.join(OVERRIDES_DIR);
         if overrides.is_dir() {
-            for entry in crate::pack::walk_repo_dir(&overrides) {
+            for entry in crate::pack::walk_pack_dir(&overrides) {
                 let rel = entry.path().strip_prefix(spec.pack_dir).expect("under pack dir");
                 zip.start_file(rel.to_string_lossy().replace('\\', "/"), opts)?;
                 zip.write_all(&std::fs::read(entry.path()).at(entry.path())?).at(&out)?;

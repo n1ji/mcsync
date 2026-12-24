@@ -1,10 +1,12 @@
-//! Map data (JourneyMap / Xaero) storage: content-addressed blobs per map
-//! plus a versioned manifest. There is no lock: clients merge locally and
-//! commit on top of the revision they read; a stale base gets 409 and the
-//! client merges again. The last N manifests are kept, and blobs nothing
-//! refers to any more are removed.
+//! Versioned file sets: map data (JourneyMap / Xaero) under `/v1/maps` and
+//! packs (mod list, configs) under `/v1/packs`. Both are content-addressed
+//! blobs per item plus a versioned manifest. There is no lock: clients merge
+//! locally and commit on top of the revision they read; a stale base gets
+//! 409 and the client merges again. The last N manifests are kept, and blobs
+//! nothing refers to any more are removed.
 
 use crate::auth::Device;
+use crate::db::Store;
 use crate::routes::{check_id, conflict, ApiError, ApiResult};
 use crate::AppState;
 use axum::body::{Body, Bytes};
@@ -20,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Largest single map file.
+/// Largest single file.
 pub const MAX_BLOB: u64 = 64 * 1024 * 1024;
 /// Largest blob batch upload or download.
 pub const MAX_BATCH_BYTES: usize = 96 * 1024 * 1024;
@@ -31,25 +33,42 @@ const MAX_FILES: usize = 200_000;
 /// Unreferenced blobs younger than this survive GC (an upload may be about
 /// to commit them).
 const GC_GRACE_SECS: u64 = 3600;
+/// Pack revisions kept at least. A revision only adds the files that
+/// changed, so a long history is cheap.
+const MIN_KEEP_PACKS: u64 = 50;
+
+/// Which store a set of routes serves.
+pub trait Kind: Send + Sync + 'static {
+    const STORE: Store;
+}
+pub struct Maps;
+pub struct Packs;
+impl Kind for Maps {
+    const STORE: Store = Store::Maps;
+}
+impl Kind for Packs {
+    const STORE: Store = Store::Packs;
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct MapFile {
+pub struct FileEntry {
     pub sha256: String,
     pub size: u64,
     pub mtime: i64,
 }
 
-pub type Manifest = BTreeMap<String, MapFile>;
+pub type Manifest = BTreeMap<String, FileEntry>;
 
-pub fn router() -> Router<Arc<AppState>> {
+pub fn router<K: Kind>() -> Router<Arc<AppState>> {
+    let root = format!("/v1/{}", K::STORE.name());
     Router::new()
-        .route("/v1/maps", get(list_maps))
-        .route("/v1/maps/{id}", get(get_map))
-        .route("/v1/maps/{id}/missing", post(missing).layer(DefaultBodyLimit::max(1024 * 1024)))
-        .route("/v1/maps/{id}/fetch", post(fetch).layer(DefaultBodyLimit::max(1024 * 1024)))
-        .route("/v1/maps/{id}/blobs", post(upload).layer(DefaultBodyLimit::max(MAX_BATCH_BYTES)))
-        .route("/v1/maps/{id}/manifest", put(commit).layer(DefaultBodyLimit::max(MAX_MANIFEST_BYTES)))
+        .route(&root, get(list::<K>))
+        .route(&format!("{root}/{{id}}"), get(get_set::<K>))
+        .route(&format!("{root}/{{id}}/missing"), post(missing::<K>).layer(DefaultBodyLimit::max(1024 * 1024)))
+        .route(&format!("{root}/{{id}}/fetch"), post(fetch::<K>).layer(DefaultBodyLimit::max(1024 * 1024)))
+        .route(&format!("{root}/{{id}}/blobs"), post(upload::<K>).layer(DefaultBodyLimit::max(MAX_BATCH_BYTES)))
+        .route(&format!("{root}/{{id}}/manifest"), put(commit::<K>).layer(DefaultBodyLimit::max(MAX_MANIFEST_BYTES)))
 }
 
 pub fn valid_sha(s: &str) -> bool {
@@ -70,16 +89,16 @@ fn safe_component(name: &str) -> bool {
 }
 
 /// Same rule as the client: relative, `/`-separated, safe names only.
-pub fn valid_map_path(rel: &str) -> bool {
+pub fn valid_path(rel: &str) -> bool {
     !rel.is_empty() && rel.len() <= 512 && rel.split('/').all(safe_component)
 }
 
-fn blob_dir(s: &AppState, id: &str) -> PathBuf {
-    s.cfg.data_dir.join("maps").join(id).join("blobs")
+fn blob_dir(s: &AppState, store: Store, id: &str) -> PathBuf {
+    s.cfg.data_dir.join(store.name()).join(id).join("blobs")
 }
 
-fn blob_path(s: &AppState, id: &str, sha: &str) -> PathBuf {
-    blob_dir(s, id).join(sha)
+fn blob_path(s: &AppState, store: Store, id: &str, sha: &str) -> PathBuf {
+    blob_dir(s, store, id).join(sha)
 }
 
 #[derive(Deserialize)]
@@ -101,8 +120,8 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
     Ok(tokio::task::spawn_blocking(f).await.map_err(ApiError::internal)??)
 }
 
-async fn list_maps(State(s): State<Arc<AppState>>, _d: Device) -> ApiResult<Json<Value>> {
-    let rows = blocking(move || s.db.list_maps()).await?;
+async fn list<K: Kind>(State(s): State<Arc<AppState>>, _d: Device) -> ApiResult<Json<Value>> {
+    let rows = blocking(move || s.db.list_sets(K::STORE)).await?;
     Ok(Json(serde_json::to_value(rows).map_err(ApiError::internal)?))
 }
 
@@ -111,7 +130,7 @@ struct RevQuery {
     revision: Option<u64>,
 }
 
-async fn get_map(
+async fn get_set<K: Kind>(
     State(s): State<Arc<AppState>>,
     _d: Device,
     Path(id): Path<String>,
@@ -119,7 +138,7 @@ async fn get_map(
 ) -> ApiResult<Response> {
     check_id(&id)?;
     let id2 = id.clone();
-    let Some((revision, manifest)) = blocking(move || s.db.map_manifest(&id2, q.revision)).await? else {
+    let Some((revision, manifest)) = blocking(move || s.db.manifest(K::STORE, &id2, q.revision)).await? else {
         return Err(ApiError::new(StatusCode::NOT_FOUND, "not_found"));
     };
     // The manifest is stored as validated JSON; splice it in without re-parsing.
@@ -130,7 +149,7 @@ async fn get_map(
     Ok(([(header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-async fn missing(
+async fn missing<K: Kind>(
     State(s): State<Arc<AppState>>,
     _d: Device,
     Path(id): Path<String>,
@@ -139,16 +158,21 @@ async fn missing(
     check_id(&id)?;
     check_shas(&q.shas, MAX_QUERY_SHAS)?;
     let missing = blocking(move || {
-        Ok(q.shas.into_iter().filter(|sha| !blob_path(&s, &id, sha).is_file()).collect::<Vec<_>>())
+        Ok(q.shas.into_iter().filter(|sha| !blob_path(&s, K::STORE, &id, sha).is_file()).collect::<Vec<_>>())
     })
     .await?;
     Ok(Json(json!({ "missing": missing })))
 }
 
-async fn upload(State(s): State<Arc<AppState>>, _d: Device, Path(id): Path<String>, body: Bytes) -> ApiResult<Json<Value>> {
+async fn upload<K: Kind>(
+    State(s): State<Arc<AppState>>,
+    _d: Device,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<Value>> {
     check_id(&id)?;
     let stored = blocking(move || -> anyhow::Result<Result<usize, &'static str>> {
-        let dir = blob_dir(&s, &id);
+        let dir = blob_dir(&s, K::STORE, &id);
         std::fs::create_dir_all(&dir)?;
         let mut ar = tar::Archive::new(&body[..]);
         let mut n = 0usize;
@@ -193,14 +217,19 @@ async fn upload(State(s): State<Arc<AppState>>, _d: Device, Path(id): Path<Strin
     }
 }
 
-async fn fetch(State(s): State<Arc<AppState>>, _d: Device, Path(id): Path<String>, Json(q): Json<Shas>) -> ApiResult<Response> {
+async fn fetch<K: Kind>(
+    State(s): State<Arc<AppState>>,
+    _d: Device,
+    Path(id): Path<String>,
+    Json(q): Json<Shas>,
+) -> ApiResult<Response> {
     check_id(&id)?;
     check_shas(&q.shas, MAX_BATCH_ENTRIES)?;
     let out = blocking(move || -> anyhow::Result<Result<Vec<u8>, ApiError>> {
         let mut b = tar::Builder::new(Vec::new());
         let mut total = 0usize;
         for sha in q.shas.iter().collect::<BTreeSet<_>>() {
-            let data = match std::fs::read(blob_path(&s, &id, sha)) {
+            let data = match std::fs::read(blob_path(&s, K::STORE, &id, sha)) {
                 Ok(d) => d,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     return Ok(Err(ApiError::new(StatusCode::NOT_FOUND, "blob_not_found")))
@@ -230,7 +259,7 @@ struct CommitQuery {
     base_revision: u64,
 }
 
-async fn commit(
+async fn commit<K: Kind>(
     State(s): State<Arc<AppState>>,
     d: Device,
     Path(id): Path<String>,
@@ -243,25 +272,30 @@ async fn commit(
     if manifest.len() > MAX_FILES {
         return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "too_many_files"));
     }
-    if !manifest.iter().all(|(p, f)| valid_map_path(p) && valid_sha(&f.sha256) && f.size <= MAX_BLOB) {
+    if !manifest.iter().all(|(p, f)| valid_path(p) && valid_sha(&f.sha256) && f.size <= MAX_BLOB) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_manifest"));
     }
     let result = blocking(move || -> anyhow::Result<Result<u64, ApiError>> {
         // One commit + GC at a time, so GC never sees a half-made revision.
-        let _gate = s.maps_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let _gate = s.sets_gate.lock().unwrap_or_else(|p| p.into_inner());
         for f in manifest.values() {
-            match std::fs::metadata(blob_path(&s, &id, &f.sha256)) {
+            match std::fs::metadata(blob_path(&s, K::STORE, &id, &f.sha256)) {
                 Ok(m) if m.len() == f.size => {}
                 _ => return Ok(Err(ApiError::new(StatusCode::CONFLICT, "missing_blobs"))),
             }
         }
         let size: u64 = manifest.values().map(|f| f.size).sum();
         let json = serde_json::to_string(&manifest)?;
-        let rev = match s.db.commit_map(&id, &d.name, q.base_revision, &json, manifest.len() as u64, size, s.cfg.keep_snapshots)? {
+        let keep = match K::STORE {
+            Store::Maps => s.cfg.keep_snapshots,
+            Store::Packs => s.cfg.keep_snapshots.max(MIN_KEEP_PACKS),
+        };
+        let files = manifest.len() as u64;
+        let rev = match s.db.commit_set(K::STORE, &id, &d.name, q.base_revision, &json, files, size, keep)? {
             Ok(rev) => rev,
             Err(current) => return Ok(Err(conflict(current, q.base_revision))),
         };
-        gc(&s, &id)?;
+        gc(&s, K::STORE, &id)?;
         Ok(Ok(rev))
     })
     .await??;
@@ -269,13 +303,13 @@ async fn commit(
 }
 
 /// Remove blobs no kept revision refers to (after a grace period).
-fn gc(s: &AppState, id: &str) -> anyhow::Result<()> {
+fn gc(s: &AppState, store: Store, id: &str) -> anyhow::Result<()> {
     let mut keep = BTreeSet::new();
-    for m in s.db.kept_map_manifests(id)? {
+    for m in s.db.kept_manifests(store, id)? {
         let m: Manifest = serde_json::from_str(&m)?;
         keep.extend(m.into_values().map(|f| f.sha256));
     }
-    let Ok(rd) = std::fs::read_dir(blob_dir(s, id)) else { return Ok(()) };
+    let Ok(rd) = std::fs::read_dir(blob_dir(s, store, id)) else { return Ok(()) };
     let now = std::time::SystemTime::now();
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -304,9 +338,9 @@ mod tests {
         assert!(valid_sha(&"a".repeat(64)));
         assert!(!valid_sha(&"A".repeat(64)));
         assert!(!valid_sha("../x"));
-        assert!(valid_map_path("overworld/day/0,0.png"));
+        assert!(valid_path("overworld/day/0,0.png"));
         for bad in ["", "../x", "a//b", "/x", "a\\b", "C:/x", "nul/x", "a/./b"] {
-            assert!(!valid_map_path(bad), "{bad:?}");
+            assert!(!valid_path(bad), "{bad:?}");
         }
     }
 }

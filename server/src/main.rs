@@ -1,11 +1,13 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use mcsync_server::{app, generate_token, hash_token, Config, Db};
+use mcsync_server::{
+    app, generate_pairing_code, generate_token, hash_pairing_code, hash_token, valid_device_name, Config, Db,
+};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "mcsync-server", version, about = "mcsync world snapshot + lock server")]
+#[command(name = "mcsync-server", version, about = "mcsync server: packs, worlds and maps")]
 struct Cli {
     /// Data directory (snapshots + database)
     #[arg(long, env = "MCSYNC_DATA", default_value = "/data", global = true)]
@@ -33,7 +35,16 @@ enum Cmd {
         #[arg(long, env = "MCSYNC_TRUST_CF_HEADER", default_value_t = false)]
         trust_cf_header: bool,
     },
-    /// Issue (or re-issue) a token for a device. Printed once; only its hash is stored.
+    /// Print a pairing code to paste into the mcsync app. Each code adds one computer.
+    Pair {
+        /// Address the app should use, e.g. https://mcsync.example.com
+        #[arg(long, env = "MCSYNC_PUBLIC_URL")]
+        url: Option<String>,
+        /// Minutes until the code expires
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=1440))]
+        minutes: u32,
+    },
+    /// Issue (or re-issue) a token for a device by hand. Printed once; only its hash is stored.
     IssueToken {
         #[arg(long)]
         device: String,
@@ -63,8 +74,25 @@ fn healthcheck(addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn valid_device_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+const LOCAL_URL: &str = "http://localhost:8080";
+
+/// Tidy the public address and check that the app will accept it.
+fn public_url(raw: Option<String>) -> Result<String> {
+    let raw = raw.unwrap_or_default();
+    let raw = raw.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return Ok(LOCAL_URL.into());
+    }
+    let url = if raw.contains("://") { raw.to_string() } else { format!("https://{raw}") };
+    anyhow::ensure!(
+        !url.contains('#') && !url.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "'{raw}' is not a valid address"
+    );
+    let loopback = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
+        .iter()
+        .any(|p| url.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+    anyhow::ensure!(url.starts_with("https://") || loopback, "the address must start with https://");
+    Ok(url)
 }
 
 #[tokio::main]
@@ -97,6 +125,17 @@ async fn main() -> Result<()> {
                 })
                 .await?;
         }
+        Cmd::Pair { url, minutes } => {
+            let url = public_url(url)?;
+            let db = Db::open(&cli.data.join("mcsync.db"))?;
+            let code = generate_pairing_code();
+            db.add_pairing(&hash_pairing_code(&code), i64::from(minutes) * 60)?;
+            println!("Pairing code for one computer (works once, for {minutes} minutes):\n\n  {url}#{code}\n");
+            println!("Paste the whole line into the mcsync app.");
+            if url == LOCAL_URL {
+                println!("No public address is set, so this code only works on this machine.");
+            }
+        }
         Cmd::IssueToken { device } => {
             anyhow::ensure!(valid_device_name(&device), "device name: 1-64 chars of A-Z a-z 0-9 - _ .");
             let db = Db::open(&cli.data.join("mcsync.db"))?;
@@ -127,4 +166,22 @@ async fn main() -> Result<()> {
         Cmd::Healthcheck { .. } => unreachable!("handled above"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_urls() {
+        let ok = |s: &str| public_url(Some(s.into())).unwrap();
+        assert_eq!(ok("mcsync.example.com"), "https://mcsync.example.com");
+        assert_eq!(ok(" https://mcsync.example.com/ "), "https://mcsync.example.com");
+        assert_eq!(ok("http://localhost:9000"), "http://localhost:9000");
+        assert_eq!(ok(""), LOCAL_URL);
+        assert_eq!(public_url(None).unwrap(), LOCAL_URL);
+        for bad in ["http://mcsync.example.com", "http://localhost.evil.com", "https://a b", "https://a#b"] {
+            assert!(public_url(Some(bad.into())).is_err(), "{bad}");
+        }
+    }
 }

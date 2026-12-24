@@ -84,3 +84,25 @@ async fn two_devices_sync_and_resolve_conflicts() {
     // In sync now.
     assert!(matches!(pull_world(&mac, &mut st_b, &wb, None).await.unwrap(), Outcome::UpToDate { version: 3, .. }));
 }
+
+#[tokio::test]
+async fn worlds_move_to_a_new_server() {
+    let (old, new) = (common::start(|_| {}).await, common::start(|_| {}).await);
+    let tmp = tempfile::tempdir().unwrap();
+    make_world(tmp.path(), b"one");
+    let mut st = SyncState::default();
+    let id = mcsync_core::world::world_id("Pack", "World");
+    let w = WorldRef { game_dir: tmp.path(), world: "World", id: id.clone() };
+    let c = SyncClient::new(&old.url, &old.tokens[0]).unwrap();
+    c.lock(&id).await.unwrap();
+    for version in 1..=3 {
+        std::fs::write(tmp.path().join("saves/World/level.dat"), "x".repeat(version)).unwrap();
+        push_world(&c, &mut st, &w, None).await.unwrap();
+    }
+
+    // Unchanged since the last push, but this server has never seen it.
+    let c = SyncClient::new(&new.url, &new.tokens[0]).unwrap();
+    c.lock(&id).await.unwrap();
+    assert!(matches!(push_world(&c, &mut st, &w, None).await.unwrap(), Outcome::Pushed { version: 1, .. }));
+    assert!(matches!(push_world(&c, &mut st, &w, None).await.unwrap(), Outcome::UpToDate { version: 1, .. }));
+}

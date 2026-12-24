@@ -26,8 +26,34 @@ pub struct WorldRow {
     pub versions: Vec<u64>,
 }
 
+/// Versioned sets of files (map data, packs) that share one storage scheme:
+/// a table with the current revision and a table with the kept manifests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Store {
+    Maps,
+    Packs,
+}
+
+impl Store {
+    /// URL segment and data folder name; also the current-state table.
+    pub fn name(self) -> &'static str {
+        match self {
+            Store::Maps => "maps",
+            Store::Packs => "packs",
+        }
+    }
+
+    /// Revisions table and its id column.
+    fn revisions(self) -> (&'static str, &'static str) {
+        match self {
+            Store::Maps => ("map_revisions", "map_id"),
+            Store::Packs => ("pack_revisions", "pack_id"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
-pub struct MapRow {
+pub struct SetRow {
     pub id: String,
     pub revision: u64,
     pub files: u64,
@@ -96,6 +122,26 @@ CREATE TABLE IF NOT EXISTS map_revisions (
     device TEXT NOT NULL,
     PRIMARY KEY (map_id, revision)
 );
+CREATE TABLE IF NOT EXISTS packs (
+    id TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL,
+    files INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT
+);
+CREATE TABLE IF NOT EXISTS pack_revisions (
+    pack_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    manifest TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    PRIMARY KEY (pack_id, revision)
+);
+CREATE TABLE IF NOT EXISTS pairings (
+    code_hash TEXT PRIMARY KEY,
+    expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS locks (
     world_id TEXT PRIMARY KEY,
     device TEXT NOT NULL,
@@ -155,6 +201,56 @@ impl Db {
             conn.execute("UPDATE devices SET last_seen = ?1 WHERE name = ?2", params![crate::now(), n])?;
         }
         Ok(name)
+    }
+
+    // ---- pairing ----
+
+    /// Store the hash of a new pairing code and drop expired ones.
+    pub fn add_pairing(&self, code_hash: &str, ttl_secs: i64) -> anyhow::Result<()> {
+        let conn = self.conn();
+        let now = crate::now();
+        conn.execute("DELETE FROM pairings WHERE expires_at <= ?1", [now])?;
+        conn.execute(
+            "INSERT INTO pairings (code_hash, expires_at) VALUES (?1, ?2)",
+            params![code_hash, now + ttl_secs],
+        )?;
+        Ok(())
+    }
+
+    /// Use up a pairing code and register a device for it, in one
+    /// transaction so a code can never be redeemed twice. Returns the device
+    /// name (`wanted`, or `wanted-2`... if an active device has that name),
+    /// or None if the code is unknown, used or expired.
+    pub fn redeem_pairing(&self, code_hash: &str, wanted: &str, token_hash: &str) -> anyhow::Result<Option<String>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = crate::now();
+        let used = tx.execute("DELETE FROM pairings WHERE code_hash = ?1 AND expires_at > ?2", params![code_hash, now])?;
+        if used == 0 {
+            return Ok(None);
+        }
+        let mut name = wanted.to_string();
+        let mut n = 2;
+        loop {
+            let taken: Option<i64> = tx
+                .query_row("SELECT 1 FROM devices WHERE name = ?1 AND revoked = 0", [&name], |r| r.get(0))
+                .optional()?;
+            if taken.is_none() {
+                break;
+            }
+            let suffix = format!("-{n}");
+            let keep = wanted.len().min(crate::auth::MAX_DEVICE_NAME - suffix.len());
+            name = format!("{}{suffix}", &wanted[..keep]);
+            n += 1;
+        }
+        tx.execute(
+            "INSERT INTO devices (name, token_hash, created_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(name) DO UPDATE SET token_hash = excluded.token_hash, created_at = excluded.created_at,
+               last_seen = NULL, revoked = 0",
+            params![name, token_hash, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(name))
     }
 
     // ---- worlds ----
@@ -344,15 +440,15 @@ impl Db {
         Ok(CommitResult::Committed { version, pruned })
     }
 
-    // ---- maps ----
+    // ---- file sets (maps, packs) ----
 
-    pub fn list_maps(&self) -> anyhow::Result<Vec<MapRow>> {
+    pub fn list_sets(&self, store: Store) -> anyhow::Result<Vec<SetRow>> {
         let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT id, revision, files, size, updated_at, updated_by FROM maps ORDER BY id")?;
+        let sql = format!("SELECT id, revision, files, size, updated_at, updated_by FROM {} ORDER BY id", store.name());
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |r| {
-                Ok(MapRow {
+                Ok(SetRow {
                     id: r.get(0)?,
                     revision: r.get::<_, i64>(1)? as u64,
                     files: r.get::<_, i64>(2)? as u64,
@@ -366,18 +462,22 @@ impl Db {
     }
 
     /// (revision, manifest JSON) of the latest or a given kept revision.
-    pub fn map_manifest(&self, id: &str, revision: Option<u64>) -> anyhow::Result<Option<(u64, String)>> {
-        let sql = "SELECT revision, manifest FROM map_revisions WHERE map_id = ?1 AND (?2 IS NULL OR revision = ?2)
-                   ORDER BY revision DESC LIMIT 1";
+    pub fn manifest(&self, store: Store, id: &str, revision: Option<u64>) -> anyhow::Result<Option<(u64, String)>> {
+        let (table, key) = store.revisions();
+        let sql = format!(
+            "SELECT revision, manifest FROM {table} WHERE {key} = ?1 AND (?2 IS NULL OR revision = ?2)
+             ORDER BY revision DESC LIMIT 1"
+        );
         Ok(self
             .conn()
-            .query_row(sql, params![id, revision.map(|v| v as i64)], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))
+            .query_row(&sql, params![id, revision.map(|v| v as i64)], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))
             .optional()?)
     }
 
-    pub fn kept_map_manifests(&self, id: &str) -> anyhow::Result<Vec<String>> {
+    pub fn kept_manifests(&self, store: Store, id: &str) -> anyhow::Result<Vec<String>> {
+        let (table, key) = store.revisions();
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT manifest FROM map_revisions WHERE map_id = ?1")?;
+        let mut stmt = conn.prepare(&format!("SELECT manifest FROM {table} WHERE {key} = ?1"))?;
         let rows = stmt.query_map([id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
         Ok(rows)
     }
@@ -385,8 +485,9 @@ impl Db {
     /// Record a new manifest if `base` is the current revision. Returns the
     /// new revision, or Err(current) on a stale base.
     #[allow(clippy::too_many_arguments)]
-    pub fn commit_map(
+    pub fn commit_set(
         &self,
+        store: Store,
         id: &str,
         device: &str,
         base: u64,
@@ -395,11 +496,13 @@ impl Db {
         size: u64,
         keep: u64,
     ) -> anyhow::Result<Result<u64, u64>> {
+        let head = store.name();
+        let (table, key) = store.revisions();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let now = crate::now();
         let current: u64 = tx
-            .query_row("SELECT revision FROM maps WHERE id = ?1", [id], |r| r.get::<_, i64>(0))
+            .query_row(&format!("SELECT revision FROM {head} WHERE id = ?1"), [id], |r| r.get::<_, i64>(0))
             .optional()?
             .unwrap_or(0) as u64;
         if base != current {
@@ -407,17 +510,19 @@ impl Db {
         }
         let rev = current + 1;
         tx.execute(
-            "INSERT INTO map_revisions (map_id, revision, manifest, created_at, device) VALUES (?1, ?2, ?3, ?4, ?5)",
+            &format!("INSERT INTO {table} ({key}, revision, manifest, created_at, device) VALUES (?1, ?2, ?3, ?4, ?5)"),
             params![id, rev as i64, manifest, now, device],
         )?;
         tx.execute(
-            "INSERT INTO maps (id, revision, files, size, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, files = excluded.files,
-               size = excluded.size, updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            &format!(
+                "INSERT INTO {head} (id, revision, files, size, updated_at, updated_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET revision = excluded.revision, files = excluded.files,
+                   size = excluded.size, updated_at = excluded.updated_at, updated_by = excluded.updated_by"
+            ),
             params![id, rev as i64, files as i64, size as i64, now, device],
         )?;
         tx.execute(
-            "DELETE FROM map_revisions WHERE map_id = ?1 AND revision <= ?2",
+            &format!("DELETE FROM {table} WHERE {key} = ?1 AND revision <= ?2"),
             params![id, rev as i64 - keep.max(1) as i64],
         )?;
         tx.commit()?;
