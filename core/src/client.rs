@@ -153,11 +153,7 @@ impl SyncClient {
                 "conflict" => {
                     return Err(Error::Conflict { server: e.server_version.unwrap_or(0), base: e.base_version })
                 }
-                "unauthorized" => {
-                    return Err(Error::Invalid(
-                        "The server doesn't know this computer. Paste a new pairing code in Settings.".into(),
-                    ))
-                }
+                "unauthorized" => return Err(Error::Unauthorized),
                 "invalid_code" => {
                     return Err(Error::Invalid(
                         "This pairing code is wrong, already used or expired. Make a new one on the server.".into(),
@@ -168,6 +164,8 @@ impl SyncClient {
                 }
                 _ => {}
             }
+        } else if matches!(status.as_u16(), 502..=504 | 520..=530) {
+            return Err(Error::Unavailable(status.as_u16()));
         }
         Err(Error::Server { status: status.as_u16(), body })
     }

@@ -20,6 +20,11 @@ pub enum Error {
     Locked { holder: String },
     #[error("{}", http_message(.0))]
     Http(#[from] reqwest::Error),
+    #[error("The server doesn't know this computer. Paste a new pairing code in Settings.")]
+    Unauthorized,
+    /// A proxy (Cloudflare) answered because the server itself did not.
+    #[error("Your server can't be reached right now (error {0}). Check that it is running.")]
+    Unavailable(u16),
     #[error("server returned {status}: {body}")]
     Server { status: u16, body: String },
     #[error("json error: {0}")]
@@ -32,6 +37,14 @@ pub enum Error {
     Zip(#[from] zip::result::ZipError),
     #[error("keychain error: {0}")]
     Keyring(#[from] keyring::Error),
+}
+
+impl Error {
+    /// The server can't be talked to at all; trying the next step is
+    /// pointless.
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Error::Http(_) | Error::Unauthorized | Error::Unavailable(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

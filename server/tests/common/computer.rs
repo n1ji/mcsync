@@ -164,8 +164,8 @@ impl Host for TestHost {
     fn data_dir(&self) -> PathBuf {
         self.data.clone()
     }
-    fn find_game(&self, _: &Path) -> Option<u32> {
-        self.game.load(Ordering::Relaxed).then_some(1)
+    fn find_games(&self, dirs: &[PathBuf]) -> Vec<Option<u32>> {
+        dirs.iter().map(|_| self.game.load(Ordering::Relaxed).then_some(1)).collect()
     }
     fn is_running(&self, _: u32) -> bool {
         self.game.load(Ordering::Relaxed)

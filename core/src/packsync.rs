@@ -73,7 +73,7 @@ pub struct Report {
     pub slug: String,
     /// Server revision after the sync.
     pub revision: u64,
-    /// This computer changed the pack on the server.
+    /// This computer changed mods or settings on the server.
     pub uploaded: bool,
     /// Mods and packs downloaded to this computer.
     pub added: Vec<String>,
@@ -354,8 +354,11 @@ impl PackSync<'_> {
         let remote_tree = remote.as_ref().map(|r| &r.tree).unwrap_or(&empty);
         let new_tree = write_mirror(inst, slug, &mirror, &local, &target, remote.as_ref(), worlds)?;
         let mut revision = remote.as_ref().map(|r| r.revision).unwrap_or(0);
-        let uploaded = !same_content(&new_tree, remote_tree);
-        if uploaded {
+        let without_worlds = |t: &Tree| -> Tree {
+            t.iter().filter(|(p, _)| *p != WORLDS_FILE).map(|(p, f)| (p.clone(), f.clone())).collect()
+        };
+        let uploaded = !same_content(&without_worlds(&new_tree), &without_worlds(remote_tree));
+        if !same_content(&new_tree, remote_tree) {
             (self.progress)("Uploading changes".into());
             if files::upload_new(self.client, Store::Packs, slug, &mirror, &new_tree, remote_tree).await?.is_none() {
                 return Ok(None);
@@ -681,9 +684,39 @@ impl PackSync<'_> {
     }
 }
 
-/// Server revision of the pack at the instance's last sync.
-pub fn synced_revision(data_dir: &Path, inst: &Instance) -> Option<u64> {
-    Some(Link::load(&Link::path(data_dir, inst)).revision).filter(|r| *r > 0)
+/// What this computer knows about an instance's pack without asking the
+/// server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalPack {
+    /// Server revision at the last sync. None: never synced with this pack.
+    pub revision: Option<u64>,
+    /// Mods or settings changed here since then.
+    pub changed: bool,
+}
+
+pub fn local_pack(data_dir: &Path, inst: &Instance, slug: &str) -> Result<LocalPack> {
+    let mut link = Link::load(&Link::path(data_dir, inst));
+    if link.slug != slug || link.revision == 0 {
+        return Ok(LocalPack { revision: None, changed: true });
+    }
+    let disk = read_disk(&inst.game_dir, &mut link.sha1, &mut link.sha256)?;
+    let mut configs = shas(&disk.configs);
+    let mut files = BTreeSet::new();
+    for (sha, paths) in disk.hashed {
+        // Resource and shader packs nobody hosts are synced like settings.
+        if let Some(was) = link.overrides.get(&paths[0]) {
+            let now = override_entry(&inst.game_dir, &paths[0], &mut link.sha256)?.sha256;
+            if *was == now {
+                configs.insert(paths[0].clone(), now);
+                continue;
+            }
+        }
+        if !link.unshared.contains(&sha) && !link.absent.contains(&sha) {
+            files.insert(sha);
+        }
+    }
+    let had: BTreeSet<String> = link.files.difference(&link.absent).cloned().collect();
+    Ok(LocalPack { revision: Some(link.revision), changed: files != had || configs != link.overrides })
 }
 
 /// Remember that the user wants to play without the files that are missing

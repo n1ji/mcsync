@@ -23,6 +23,14 @@ pub struct WorldState {
     pub synced_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapState {
+    /// Server revision of the last sync.
+    pub revision: u64,
+    /// Content fingerprint at that moment, to detect local changes.
+    pub fingerprint: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncState {
     /// world key (`<game_dir>|<world>`) -> state
@@ -31,9 +39,9 @@ pub struct SyncState {
     /// instance key -> pack slug
     #[serde(default)]
     pub links: BTreeMap<String, String>,
-    /// map key (`<game_dir>|<map id>`) -> server revision of the last map sync
+    /// map key (`<game_dir>|<map id>`) -> state
     #[serde(default)]
-    pub maps: BTreeMap<String, u64>,
+    pub map_items: BTreeMap<String, MapState>,
 }
 
 pub fn instance_key(inst: &Instance) -> String {

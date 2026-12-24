@@ -8,97 +8,133 @@
     <script type="module" src="/src/main.ts"></script>
   </head>
   <body>
-    <header class="topbar">
-      <div class="brand"><span class="logo"></span>mcsync</div>
-      <div class="topbar-actions">
-        <button id="btn-refresh" class="ghost">Refresh</button>
-        <button id="btn-sync-repo" class="ghost">Sync pack repo</button>
-        <button id="btn-settings" class="ghost">Settings</button>
-      </div>
-    </header>
+    <section id="pair" class="pair" hidden>
+      <form id="pair-form" novalidate>
+        <h1>Connect this computer</h1>
+        <p>Paste the pairing code that your server printed.</p>
+        <label class="sr" for="pair-code">Pairing code</label>
+        <input id="pair-code" class="code" autocomplete="off" spellcheck="false" placeholder="https://mcsync.example.com#XXXX-XXXX-XXXX" />
+        <p id="pair-error" class="error-text" role="alert"></p>
+        <button class="primary">Connect</button>
+        <p class="hint">
+          No code? Run <code>./setup.sh</code> on your server. Every computer needs its own code, and a code expires
+          after an hour.
+        </p>
+      </form>
+    </section>
 
-    <main class="layout">
-      <aside class="sidebar">
-        <input id="filter" type="search" placeholder="Filter instances" />
-        <div id="instance-list" class="instance-list"></div>
+    <div id="app" class="app" hidden>
+      <aside class="side">
+        <div class="brand"><span class="logo"></span>mcsync</div>
+        <input id="filter" type="search" placeholder="Find an instance" aria-label="Find an instance" hidden />
+        <nav id="list" class="list" aria-label="Instances"></nav>
+        <footer class="side-foot">
+          <span id="server" class="server"></span>
+          <button id="btn-settings" class="quiet">Settings</button>
+        </footer>
       </aside>
+      <main id="main" class="main"></main>
+    </div>
 
-      <section class="content">
-        <div id="sessions"></div>
-        <div id="detail" class="detail empty">
-          <p>Select an instance.</p>
-        </div>
-      </section>
-    </main>
-
-    <div id="toast" class="toast" hidden></div>
+    <div id="working" class="working" role="status" hidden><span class="spinner"></span><span id="working-text"></span></div>
+    <div id="toast" class="toast" role="status" hidden></div>
 
     <dialog id="dlg-settings">
       <form method="dialog" id="settings-form">
         <h2>Settings</h2>
-        <fieldset>
-          <legend>World server</legend>
-          <label>Server URL <input name="server_url" type="url" placeholder="https://mcsync.example.com" /></label>
-          <label>Device token <span class="secret-state" data-secret="device-token"></span>
-            <input name="device-token" type="password" autocomplete="off" placeholder="leave empty to keep" /></label>
-          <button type="button" id="btn-test" class="ghost">Test connection</button>
-        </fieldset>
-        <fieldset>
-          <legend>Pack repo (git)</legend>
-          <label>Repo URL <input name="git_repo_url" type="text" placeholder="git@github.com:you/mc-packs.git" /></label>
-          <label>Local checkout <input name="repo_dir" type="text" /></label>
-          <label>Git token (HTTPS only) <span class="secret-state" data-secret="git-token"></span>
-            <input name="git-token" type="password" autocomplete="off" placeholder="leave empty to keep" /></label>
-        </fieldset>
-        <fieldset>
-          <legend>Mod resolution</legend>
-          <label>CurseForge API key <span class="secret-state" data-secret="curseforge-api-key"></span>
-            <input name="curseforge-api-key" type="password" autocomplete="off" placeholder="leave empty to keep" /></label>
-        </fieldset>
-        <fieldset>
-          <legend>Launcher paths (optional overrides)</legend>
-          <label>Prism-format data dirs (PineconeMC, portable Prism), one per line
-            <textarea name="prism_dirs" rows="2"></textarea></label>
-          <label>Modrinth App data dir <input name="modrinth_dir" type="text" /></label>
-          <label>CurseForge Instances dir <input name="curseforge_dir" type="text" /></label>
-          <label>Export folder <input name="export_dir" type="text" /></label>
-        </fieldset>
-        <fieldset>
-          <legend>Map sync (JourneyMap, Xaero's)</legend>
-          <label class="check"><input name="maps_enabled" type="checkbox" /> Sync map data</label>
-          <p class="hint">Folders relative to the instance's game folder, one per line. Adjust them if your map mod version stores data elsewhere.</p>
-          <label>JourneyMap data folders (contain <code>sp/</code> and <code>mp/</code>) <textarea name="journeymap_roots" rows="2"></textarea></label>
-          <label>Xaero's Minimap folders <textarea name="xaero_minimap_roots" rows="2"></textarea></label>
-          <label>Xaero's World Map folders <textarea name="xaero_worldmap_roots" rows="2"></textarea></label>
-        </fieldset>
-        <label class="check"><input name="auto_mode" type="checkbox" /> Auto mode: lock and push worlds automatically when a linked instance runs, and sync maps before launch and after exit</label>
-        <p class="hint">Secrets are stored in the OS keychain, never in the settings file.</p>
-        <div class="dialog-actions">
-          <button value="cancel" class="ghost" formnovalidate>Cancel</button>
-          <button id="btn-save-settings" value="save" class="primary">Save</button>
+
+        <h3>Server</h3>
+        <p id="settings-server"></p>
+        <div class="inline">
+          <input name="pair_code" class="code" autocomplete="off" spellcheck="false" aria-label="New pairing code" placeholder="New pairing code, to connect again" />
+          <button type="button" id="btn-pair-again">Connect</button>
+        </div>
+
+        <h3>Starting Minecraft yourself</h3>
+        <label class="check"><input name="auto_mode" type="checkbox" /> Sync after playing, even if I didn't press Play here</label>
+        <p class="hint">
+          mcsync has to be open. It uploads when you quit Minecraft, but it can't download anything before the game
+          starts. Only Play does that.
+        </p>
+
+        <h3>Mods from CurseForge</h3>
+        <label>API key <span class="set-state" data-secret="curseforge-api-key"></span>
+          <input name="curseforge-api-key" type="password" autocomplete="off" /></label>
+        <p class="hint">Only needed for mods that are not on Modrinth. The key is free at console.curseforge.com and stays in this computer's keychain.</p>
+
+        <details>
+          <summary>Advanced</summary>
+          <h3>Launcher folders</h3>
+          <p class="hint">Only needed if mcsync doesn't find a launcher.</p>
+          <label>Prism Launcher and PineconeMC, one folder per line <textarea name="prism_dirs" rows="2" spellcheck="false"></textarea></label>
+          <label>Modrinth App <input name="modrinth_dir" type="text" spellcheck="false" /></label>
+          <label>CurseForge instances <input name="curseforge_dir" type="text" spellcheck="false" /></label>
+
+          <h3>Maps</h3>
+          <label class="check"><input name="maps_enabled" type="checkbox" /> Sync JourneyMap and Xaero's maps</label>
+          <p class="hint">Folders inside the instance, one per line. Change them if your map mod saves somewhere else.</p>
+          <label>JourneyMap <textarea name="journeymap_roots" rows="2" spellcheck="false"></textarea></label>
+          <label>Xaero's Minimap <textarea name="xaero_minimap_roots" rows="2" spellcheck="false"></textarea></label>
+          <label>Xaero's World Map <textarea name="xaero_worldmap_roots" rows="2" spellcheck="false"></textarea></label>
+
+          <h3>Git backup of mods and settings</h3>
+          <p class="hint">Optional. After each sync, mcsync also commits the pack to this repo. Nothing is read back from it.</p>
+          <label>Repo address <input name="git_repo_url" type="text" spellcheck="false" placeholder="git@github.com:you/mc-packs.git" /></label>
+          <label>Token, for https:// addresses <span class="set-state" data-secret="git-token"></span>
+            <input name="git-token" type="password" autocomplete="off" /></label>
+          <label>Folder on this computer <input name="repo_dir" type="text" spellcheck="false" /></label>
+
+          <h3>Import files</h3>
+          <label>Folder for files that you import in the Modrinth App or CurseForge <input name="export_dir" type="text" spellcheck="false" /></label>
+        </details>
+
+        <div class="buttons end">
+          <button value="cancel" class="quiet" formnovalidate>Cancel</button>
+          <button value="save" class="primary">Save</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-target">
+      <form method="dialog">
+        <h2 id="target-title"></h2>
+        <div id="target-list" class="choices"></div>
+        <p class="hint">The Modrinth App and CurseForge can't be filled from outside. For them, mcsync makes a file that you import there.</p>
+        <div class="buttons end"><button value="" class="quiet">Cancel</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="dlg-import">
+      <form method="dialog">
+        <h2 id="import-title"></h2>
+        <p id="import-text"></p>
+        <ul id="import-missing" class="files" hidden></ul>
+        <div class="buttons end">
+          <button value="" class="quiet">Close</button>
+          <button value="show" class="primary" autofocus>Show the file</button>
         </div>
       </form>
     </dialog>
 
     <dialog id="dlg-conflict">
-      <h2>World conflict</h2>
-      <p id="conflict-text"></p>
-      <div class="dialog-actions stacked">
-        <button data-choice="keep_server" class="ghost">Keep server copy <small>your local copy is backed up</small></button>
-        <button data-choice="keep_local" class="ghost">Keep local copy <small>the server copy is backed up</small></button>
-        <button data-choice="cancel" class="ghost">Cancel</button>
-      </div>
+      <form method="dialog">
+        <h2 id="conflict-title"></h2>
+        <p>It was changed on this computer and on another one. The copy you don't keep is saved as a backup.</p>
+        <div class="choices">
+          <button value="keep_server">Keep the server's copy</button>
+          <button value="keep_local">Keep this computer's copy</button>
+        </div>
+        <div class="buttons end"><button value="" class="quiet" autofocus>Decide later</button></div>
+      </form>
     </dialog>
 
-    <dialog id="dlg-move">
-      <form method="dialog" id="move-form">
-        <h2>Move pack to launcher</h2>
-        <label>Target launcher <select name="target"></select></label>
-        <label>Instance name <input name="name" type="text" /></label>
-        <p class="hint">Prism-format launchers get a ready instance. Modrinth App and CurseForge get an import file.</p>
-        <div class="dialog-actions">
-          <button value="cancel" class="ghost" formnovalidate>Cancel</button>
-          <button value="go" class="primary">Create</button>
+    <dialog id="dlg-close">
+      <form method="dialog">
+        <h2>mcsync isn't finished yet</h2>
+        <p id="close-text"></p>
+        <div class="buttons end">
+          <button value="quit" class="quiet">Close anyway</button>
+          <button value="" class="primary" autofocus>Keep it open</button>
         </div>
       </form>
     </dialog>

@@ -12,13 +12,13 @@ use crate::maps::{self, MapReport};
 use crate::pack;
 use crate::packsync::{self, mirror_dir, Choice, Installed, PackSync, Pick};
 use crate::resolve::Resolver;
-use crate::state::{instance_key, map_key, world_key, SyncState};
+use crate::state::{instance_key, map_key, world_key, MapState, SyncState};
 use crate::sync::{pull_world, push_world, Locks, Outcome, Resolution, WorldRef};
 use crate::{blocking, git, process, world};
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -47,9 +47,9 @@ pub trait Host: Send + Sync + 'static {
     fn data_dir(&self) -> PathBuf {
         data_dir()
     }
-    /// Process id of Minecraft running from this folder.
-    fn find_game(&self, game_dir: &Path) -> Option<u32> {
-        process::find_game_processes(game_dir).first().copied()
+    /// For each folder, the process id of Minecraft running from it.
+    fn find_games(&self, game_dirs: &[PathBuf]) -> Vec<Option<u32>> {
+        process::find_games(game_dirs)
     }
     fn is_running(&self, pid: u32) -> bool {
         process::is_running(pid)
@@ -245,8 +245,12 @@ impl<H: Host> Player<H> {
         Ok(Ctx { settings, client, inst })
     }
 
+    pub(crate) fn find_game(&self, inst: &Instance) -> Option<u32> {
+        self.host.find_games(std::slice::from_ref(&inst.game_dir)).pop().flatten()
+    }
+
     fn check_game_closed(&self, inst: &Instance) -> Result<()> {
-        match self.host.find_game(&inst.game_dir) {
+        match self.find_game(inst) {
             Some(_) => invalid("Minecraft is running from this instance. Quit it first."),
             None => Ok(()),
         }
@@ -297,7 +301,8 @@ impl<H: Host> Player<H> {
             let paths = maps::MapPaths::under(&self.host.data_dir(), &id);
             let res = maps::sync_map(&ctx.client, &item, &id, &paths).await.and_then(|r| {
                 let key = map_key(&ctx.inst.game_dir, &id);
-                SyncState::update(&self.state_path(), |s| s.maps.insert(key, r.revision))?;
+                let entry = MapState { revision: r.revision, fingerprint: world::fingerprint(&item.dir)? };
+                SyncState::update(&self.state_path(), |s| s.map_items.insert(key, entry))?;
                 Ok(r)
             });
             match res {
@@ -436,8 +441,7 @@ impl<H: Host> Player<H> {
                 Ok((!r.missing.is_empty()).then_some(Question::Missing { files: r.missing }))
             }
             Ok(packsync::Outcome::NeedsChoice(c)) => Ok(Some(Question::Choice(c))),
-            // Without the server, going on makes no sense.
-            Err(e @ Error::Http(_)) => Err(e),
+            Err(e) if e.is_offline() => Err(e),
             Err(e) => Ok(Some(Question::Failed { error: e.to_string() })),
         }
     }
@@ -519,7 +523,7 @@ impl<H: Host> Player<H> {
     async fn game_started(&self, ctx: &Ctx) -> bool {
         let start = Instant::now();
         while start.elapsed() < LAUNCH_TIMEOUT {
-            if self.host.find_game(&ctx.inst.game_dir).is_some() {
+            if self.find_game(&ctx.inst).is_some() {
                 return true;
             }
             tokio::time::sleep(self.host.poll()).await;
@@ -530,7 +534,7 @@ impl<H: Host> Player<H> {
     async fn game_closed(&self, ctx: &Ctx) {
         // Look again after each exit: launchers restart the game after a
         // crash or an update.
-        while let Some(pid) = self.host.find_game(&ctx.inst.game_dir) {
+        while let Some(pid) = self.find_game(&ctx.inst) {
             while self.host.is_running(pid) {
                 tokio::time::sleep(self.host.poll()).await;
             }
@@ -693,10 +697,18 @@ impl<H: Host> Player<H> {
             return Ok(());
         }
         let state = self.state()?;
-        for inst in launcher::detect(&settings.launchers).iter().flat_map(|l| l.list_instances().unwrap_or_default()) {
-            let key = instance_key(&inst);
-            if state.links.contains_key(&key) && !self.is_busy(&key) && self.host.find_game(&inst.game_dir).is_some() {
-                self.start(&key, Mode::Running)?;
+        let (keys, dirs): (Vec<String>, Vec<PathBuf>) = launcher::detect(&settings.launchers)
+            .iter()
+            .flat_map(|l| l.list_instances().unwrap_or_default())
+            .map(|i| (instance_key(&i), i.game_dir))
+            .filter(|(key, _)| state.links.contains_key(key) && !self.is_busy(key))
+            .unzip();
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        for (key, game) in keys.iter().zip(self.host.find_games(&dirs)) {
+            if game.is_some() {
+                self.start(key, Mode::Running)?;
             }
         }
         Ok(())

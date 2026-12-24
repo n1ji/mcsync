@@ -6,7 +6,14 @@ use crate::launcher::LauncherOverrides;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const KEYRING_SERVICE: &str = "mcsync";
+/// Settings in another folder get their own keychain entries, so one server
+/// is never sent the token of another.
+fn keyring_service() -> String {
+    match std::env::var_os("MCSYNC_CONFIG_DIR") {
+        Some(dir) => format!("mcsync {}", Path::new(&dir).display()),
+        None => "mcsync".into(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -40,7 +47,7 @@ impl Secret {
                 return Ok(Some(v));
             }
         }
-        match keyring::Entry::new(KEYRING_SERVICE, self.account())?.get_password() {
+        match keyring::Entry::new(&keyring_service(), self.account())?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.into()),
@@ -48,7 +55,7 @@ impl Secret {
     }
 
     pub fn set(self, value: &str) -> Result<()> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, self.account())?;
+        let entry = keyring::Entry::new(&keyring_service(), self.account())?;
         if value.is_empty() {
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -124,6 +131,10 @@ impl Settings {
 
     pub fn load() -> Result<Self> {
         Self::load_from(&Self::path())
+    }
+
+    pub fn is_paired(&self) -> bool {
+        self.server_url.is_some() && Secret::DeviceToken.is_set()
     }
 
     /// Client for the server this computer is paired with.

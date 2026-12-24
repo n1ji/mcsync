@@ -8,6 +8,7 @@ use mcsync_core::client::Store;
 use mcsync_core::launcher::Instance;
 use mcsync_core::play::{Answer, Mode, Phase, Player, Question, SessionView};
 use mcsync_core::state::instance_key;
+use mcsync_core::status::{Copy, Summary};
 use mcsync_core::sync::{Locks, Outcome, Resolution};
 use mcsync_core::world::world_id;
 use std::sync::atomic::Ordering;
@@ -303,13 +304,80 @@ async fn failures_leave_the_world_free_and_can_be_retried() {
 }
 
 #[tokio::test]
+async fn the_status_line_tells_the_truth() {
+    let (srv, host, tmp) = setup().await;
+    let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
+    let (on_pc, on_mac) = (pc.player(|_| {}), mac.player(|_| {}));
+    let a = pc.make_instance(&["sodium-1.jar"]);
+    put(&a, "options.txt", "fov:1");
+    put(&a, LEVEL, "1");
+    let tile = "journeymap/data/sp/World/overworld/day/0,0.png";
+    put(&a, tile, "tile");
+    // A shader pack nobody hosts travels like a settings file.
+    put(&a, "shaderpacks/own.zip", "own");
+    let key = instance_key(&a);
+    let says = async |p: &Arc<Player<TestHost>>, i: &Instance| p.detail(&instance_key(i)).await.unwrap().summary;
+    let list = |what: &[&str]| what.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+
+    assert_eq!(says(&on_pc, &a).await, Summary::New);
+    play(&pc, &on_pc, &a, || {}).await;
+    assert_eq!(says(&on_pc, &a).await, Summary::UpToDate);
+    let d = on_pc.detail(&key).await.unwrap();
+    assert!(d.on_server && d.worlds[0].status == Copy::Synced && d.maps[0].status == Copy::Synced, "{d:?}");
+    assert_eq!(d.worlds[0].updated_by.as_deref(), Some("laptop"));
+
+    // Each kind of change here is noticed.
+    put(&a, "options.txt", "fov:22");
+    assert_eq!(says(&on_pc, &a).await, Summary::Upload { what: list(&["mods or settings"]) });
+    put(&a, "options.txt", "fov:1");
+    put(&a, "mods/lithium-1.jar", "lithium-1.jar");
+    assert_eq!(says(&on_pc, &a).await, Summary::Upload { what: list(&["mods or settings"]) });
+    remove(&a, "mods/lithium-1.jar");
+    remove(&a, "mods/sodium-1.jar");
+    assert_eq!(says(&on_pc, &a).await, Summary::Upload { what: list(&["mods or settings"]) });
+    put(&a, "mods/sodium-1.jar", "sodium-1.jar");
+    put(&a, "journeymap/data/sp/World/overworld/day/9,9.png", "new tile");
+    assert_eq!(says(&on_pc, &a).await, Summary::Upload { what: list(&["maps"]) });
+    put(&a, LEVEL, "22");
+    put(&a, "saves/Second/level.dat", "x");
+    assert_eq!(says(&on_pc, &a).await, Summary::Upload { what: list(&["Second", "World", "maps"]) });
+
+    // The other computer: same name, then in use, then newer, then changed twice.
+    let b = mac.make_instance(&["sodium-1.jar"]);
+    put(&b, "options.txt", "fov:1");
+    assert_eq!(says(&on_mac, &b).await, Summary::SameName);
+    on_mac.start(&instance_key(&b), Mode::Play).unwrap();
+    wait(&on_mac, &b, &[Phase::WaitingForGame]).await;
+    assert_eq!(says(&on_pc, &a).await, Summary::InUse { world: "World".into(), device: "mac".into() });
+    let d = on_mac.detail(&instance_key(&b)).await.unwrap();
+    assert_eq!(d.worlds[0].in_use_by, None, "its own lock is not in the way");
+    play_on(&mac, &on_mac, &b, || put(&b, LEVEL, "333")).await;
+    assert_eq!(says(&on_mac, &b).await, Summary::UpToDate);
+    assert_eq!(says(&on_pc, &a).await, Summary::Conflict { world: "World".into() });
+    on_pc.download_world(&key, "World", Some(Resolution::KeepServer)).await.unwrap();
+    play(&pc, &on_pc, &a, || {}).await;
+    assert_eq!(says(&on_pc, &a).await, Summary::UpToDate);
+    let Summary::Download { what } = says(&on_mac, &b).await else { panic!() };
+    assert!(what.contains(&"mods or settings".to_string()), "a new world is part of the pack: {what:?}");
+
+    pc.game.store(true, Ordering::Relaxed);
+    assert_eq!(says(&on_pc, &a).await, Summary::Running);
+    let mut lost = Computer::new(&srv, &host, tmp.path(), 0);
+    lost.client = mcsync_core::client::SyncClient::new(&srv.url, "wrong").unwrap();
+    let d = lost.player(|_| {}).detail(&key).await.unwrap();
+    assert!(matches!(&d.summary, Summary::Offline { error } if error.contains("pair")), "{:?}", d.summary);
+    assert!(d.worlds.iter().all(|w| w.status == Copy::Unknown));
+}
+
+#[tokio::test]
 async fn locks_outlast_a_long_upload() {
-    let srv = common::start(|c| c.lock_ttl_secs = 1).await;
+    // The server counts in whole seconds: this lock lasts 1 to 2 seconds.
+    let srv = common::start(|c| c.lock_ttl_secs = 2).await;
     let c = |n: usize| mcsync_core::client::SyncClient::new(&srv.url, &srv.tokens[n]).unwrap();
     let (pc, mac) = (c(0), c(1));
     let locks = Locks::renewing_every(&pc, Duration::from_millis(200));
     locks.take("pack__world").await.unwrap();
-    tokio::time::sleep(Duration::from_millis(2500)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     assert!(mac.lock("pack__world").await.is_err());
     locks.release("pack__world").await.unwrap();
     mac.lock("pack__world").await.unwrap();

@@ -106,3 +106,16 @@ async fn worlds_move_to_a_new_server() {
     assert!(matches!(push_world(&c, &mut st, &w, None).await.unwrap(), Outcome::Pushed { version: 1, .. }));
     assert!(matches!(push_world(&c, &mut st, &w, None).await.unwrap(), Outcome::UpToDate { version: 1, .. }));
 }
+
+#[tokio::test]
+async fn a_server_that_is_down_is_explained() {
+    // What Cloudflare answers for a tunnel without a server behind it.
+    let page = (axum::http::StatusCode::from_u16(530).unwrap(), "<!doctype html><title>Error 1033</title>");
+    let router = axum::Router::new().fallback(move || async move { page });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let e = SyncClient::new(&url, "x").unwrap().list_worlds().await.unwrap_err();
+    assert!(e.is_offline());
+    assert_eq!(e.to_string(), "Your server can't be reached right now (error 530). Check that it is running.");
+}

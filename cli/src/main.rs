@@ -1,21 +1,22 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use mcsync_core::client::SyncClient;
-use mcsync_core::config::{Secret, Settings};
-use mcsync_core::git::PackRepo;
-use mcsync_core::launcher::{self, Instance, Launcher, LauncherKind, WriteOutcome};
+use mcsync_core::client::Store;
+use mcsync_core::config::{data_dir, Secret, Settings};
+use mcsync_core::launcher::{self, Instance, Launcher, LauncherKind};
 use mcsync_core::manifest::{slugify, write_mrpack};
 use mcsync_core::maps;
-use mcsync_core::pack;
-use mcsync_core::resolve::{http_client, Resolver};
+use mcsync_core::packsync::{Installed, PackSync};
+use mcsync_core::pairing;
+use mcsync_core::play::{Answer, Host, Mode, Phase, Player, Question, SessionView};
+use mcsync_core::resolve::Resolver;
 use mcsync_core::state::{instance_key, SyncState};
-use mcsync_core::sync::{self, Outcome, Resolution, WorldRef};
-use mcsync_core::world;
+use mcsync_core::sync::{Outcome, Resolution};
 use std::io::BufRead;
 use std::path::PathBuf;
+use tokio::sync::watch;
 
 #[derive(Parser)]
-#[command(name = "mcsync", version, about = "Sync Minecraft packs and worlds across launchers and PCs")]
+#[command(name = "mcsync", version, about = "Sync Minecraft packs, worlds and maps across launchers and computers")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -40,97 +41,100 @@ struct InstanceArg {
     instance: String,
 }
 
+/// Answers for a run without anyone to ask.
+#[derive(clap::Args, Clone)]
+struct Answers {
+    /// If mods differ or are missing
+    #[arg(long, value_enum)]
+    mods: Option<ModsAnswer>,
+    /// If a world changed on two computers
+    #[arg(long, value_enum)]
+    resolve: Option<Keep>,
+}
+
 #[derive(Clone, Copy, ValueEnum)]
-enum Choice {
+enum ModsAnswer {
+    /// Use the server's mods; yours move to a backup
+    Server,
+    /// Use this computer's mods, on all computers
+    Local,
+    /// Make this instance a pack of its own
+    Separate,
+    /// Go on although some mods have to be downloaded by hand
+    WithoutMissing,
+    /// Leave mods and settings alone this time
+    Skip,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Keep {
+    /// Keep the server's copy; yours moves to a backup
     KeepServer,
+    /// Keep this computer's copy; the server's is saved as a backup
     KeepLocal,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Connect this computer with the line that `mcsync-server pair` prints
+    Pair {
+        /// https://your.server#XXXX-XXXX-XXXX (asks if left out)
+        code: Option<String>,
+    },
     /// List detected launchers and their instances
     Detect {
         #[arg(long)]
         json: bool,
     },
-    /// Export an instance to a pack in the manifest repo
-    Export {
-        #[command(flatten)]
-        inst: InstanceArg,
-        /// Pack slug (defaults to the instance name)
+    /// List packs on the server
+    Packs,
+    /// Put a pack from the server into a launcher
+    Get {
         #[arg(long)]
-        pack: Option<String>,
-        /// Write the pack here instead of the repo
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Commit (and push, if a remote is set) after exporting
-        #[arg(long)]
-        commit: bool,
-    },
-    /// Create a new instance in a launcher from a pack
-    Import {
+        pack: String,
         #[command(flatten)]
         target: Target,
-        #[arg(long)]
-        pack: String,
-        /// Instance name (defaults to the pack name)
-        #[arg(long)]
-        name: Option<String>,
-        /// Read the pack from this directory instead of the repo
-        #[arg(long)]
-        pack_dir: Option<PathBuf>,
     },
-    /// Update an existing instance from a pack (replaced files are backed up)
-    Apply {
+    /// Sync, wait for the game, and sync again when it closes
+    Play {
         #[command(flatten)]
         inst: InstanceArg,
-        #[arg(long)]
-        pack: String,
+        #[command(flatten)]
+        answers: Answers,
     },
-    /// Write a pack as a .mrpack file
+    /// Sync mods, worlds and maps without playing
+    Sync {
+        #[command(flatten)]
+        inst: InstanceArg,
+        #[command(flatten)]
+        answers: Answers,
+    },
+    /// Write a pack from the server as a .mrpack file
     Mrpack {
         #[arg(long)]
         pack: String,
         #[arg(short, long)]
         out: PathBuf,
     },
-    /// Manifest repo operations
-    Repo {
-        #[command(subcommand)]
-        cmd: RepoCmd,
-    },
-    /// List worlds on the sync server
+    /// List worlds on the server
     Worlds,
-    /// Lock, upload and unlock a world
+    /// Upload one world
     PushWorld {
         #[command(flatten)]
         inst: InstanceArg,
         #[arg(long)]
         world: String,
         #[arg(long, value_enum)]
-        resolve: Option<Choice>,
-        /// Keep holding the lock after pushing
-        #[arg(long)]
-        keep_lock: bool,
+        resolve: Option<Keep>,
     },
-    /// Download a world from the sync server
+    /// Download one world
     PullWorld {
         #[command(flatten)]
         inst: InstanceArg,
         #[arg(long)]
         world: String,
         #[arg(long, value_enum)]
-        resolve: Option<Choice>,
-        /// Also take the world lock (before playing)
-        #[arg(long)]
-        lock: bool,
-    },
-    /// Release a world lock held by this device
-    Unlock {
-        #[command(flatten)]
-        inst: InstanceArg,
-        #[arg(long)]
-        world: String,
+        resolve: Option<Keep>,
     },
     /// List JourneyMap / Xaero map data of an instance and the maps on the server
     Maps {
@@ -153,20 +157,11 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
-enum RepoCmd {
-    Status,
-    Pull,
-    Push {
-        #[arg(short, long, default_value = "mcsync: update packs")]
-        message: String,
-    },
-}
-
-#[derive(Subcommand)]
 enum ConfigCmd {
     Show,
     /// Set server-url, git-repo-url, repo-dir, export-dir, prism-dir (adds),
-    /// modrinth-dir, curseforge-dir, auto-mode
+    /// modrinth-dir, curseforge-dir, auto-mode, map-sync, journeymap-roots,
+    /// xaero-minimap-roots, xaero-worldmap-roots
     Set { key: String, value: String },
     /// Store a secret in the OS keychain, read from stdin:
     /// device-token, curseforge-api-key, git-token
@@ -187,14 +182,24 @@ async fn main() -> Result<()> {
 }
 
 /// Pick a launcher by name. "pinecone" and "prism" both mean Prism format;
-/// with several Prism-format installs, the label decides.
-fn find_launcher(settings: &Settings, t: &Target) -> Result<Box<dyn Launcher>> {
+/// with several Prism-format installs, the label decides. A data dir from
+/// the command line is added to `settings` for the rest of the run.
+fn find_launcher(settings: &mut Settings, t: &Target) -> Result<Box<dyn Launcher>> {
     let kind = LauncherKind::parse(&t.launcher).ok_or_else(|| anyhow!("unknown launcher '{}'", t.launcher))?;
     if let Some(dir) = &t.data_dir {
         let l: Option<Box<dyn Launcher>> = match kind {
-            LauncherKind::Prism => launcher::prism::PrismLauncher::open(dir).map(|l| Box::new(l) as _),
-            LauncherKind::Modrinth => launcher::modrinth::ModrinthApp::open(dir).map(|l| Box::new(l) as _),
-            LauncherKind::CurseForge => launcher::curseforge::CurseForge::open(dir).map(|l| Box::new(l) as _),
+            LauncherKind::Prism => {
+                settings.launchers.prism.push(dir.clone());
+                launcher::prism::PrismLauncher::open(dir).map(|l| Box::new(l) as _)
+            }
+            LauncherKind::Modrinth => {
+                settings.launchers.modrinth = Some(dir.clone());
+                launcher::modrinth::ModrinthApp::open(dir).map(|l| Box::new(l) as _)
+            }
+            LauncherKind::CurseForge => {
+                settings.launchers.curseforge = Some(dir.clone());
+                launcher::curseforge::CurseForge::open(dir).map(|l| Box::new(l) as _)
+            }
         };
         return l.ok_or_else(|| anyhow!("{} is not a {kind} data dir", dir.display()));
     }
@@ -214,31 +219,16 @@ fn find_launcher(settings: &Settings, t: &Target) -> Result<Box<dyn Launcher>> {
     Ok(all.swap_remove(pos))
 }
 
-fn find_instance(settings: &Settings, a: &InstanceArg) -> Result<(Box<dyn Launcher>, Instance)> {
+fn find_instance(settings: &mut Settings, a: &InstanceArg) -> Result<Instance> {
     let l = find_launcher(settings, &a.target)?;
-    let inst = match l.read_instance(&a.instance) {
-        Ok(i) => i,
-        Err(_) => l
-            .list_instances()?
-            .into_iter()
-            .find(|i| i.name.eq_ignore_ascii_case(&a.instance))
-            .ok_or_else(|| anyhow!("no instance '{}' in {}", a.instance, l.label()))?,
-    };
-    Ok((l, inst))
-}
-
-fn open_repo(settings: &Settings) -> Result<PackRepo> {
-    Ok(PackRepo::open_or_init(&settings.repo_dir, settings.git_repo_url.as_deref(), Secret::GitToken.get()?)?)
-}
-
-fn sync_client(settings: &Settings) -> Result<SyncClient> {
-    let url = settings.server_url.as_deref().context("server-url not set (mcsync config set server-url ...)")?;
-    let token = Secret::DeviceToken.get()?.context("device token not set (mcsync config secret device-token)")?;
-    Ok(SyncClient::new(url, &token)?)
-}
-
-fn pack_slug(state: &SyncState, inst: &Instance) -> String {
-    state.pack_for(inst).map(str::to_string).unwrap_or_else(|| slugify(&inst.name))
+    let mut all = l.list_instances()?;
+    let wanted = a.instance.to_lowercase();
+    let pos = all
+        .iter()
+        .position(|i| i.id == a.instance)
+        .or_else(|| all.iter().position(|i| i.name.to_lowercase() == wanted || i.id.to_lowercase() == wanted))
+        .ok_or_else(|| anyhow!("no instance '{}' in {}", a.instance, l.label()))?;
+    Ok(all.swap_remove(pos))
 }
 
 /// Comma-separated list of relative folders.
@@ -246,10 +236,10 @@ fn split_list(v: &str) -> Vec<String> {
     v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }
 
-fn choice(c: Option<Choice>) -> Option<Resolution> {
-    c.map(|c| match c {
-        Choice::KeepServer => Resolution::KeepServer,
-        Choice::KeepLocal => Resolution::KeepLocal,
+fn resolution(k: Option<Keep>) -> Option<Resolution> {
+    k.map(|k| match k {
+        Keep::KeepServer => Resolution::KeepServer,
+        Keep::KeepLocal => Resolution::KeepLocal,
     })
 }
 
@@ -268,10 +258,153 @@ fn print_outcome(o: &Outcome) -> Result<()> {
     Ok(())
 }
 
+/// Runs sessions for the terminal.
+struct Terminal {
+    settings: Settings,
+    changed: watch::Sender<()>,
+}
+
+impl Host for Terminal {
+    fn show(&self, _: Vec<SessionView>) {
+        self.changed.send_replace(());
+    }
+    fn settings(&self) -> mcsync_core::Result<Settings> {
+        Ok(self.settings.clone())
+    }
+}
+
+fn player(settings: Settings) -> (std::sync::Arc<Player<Terminal>>, watch::Receiver<()>) {
+    let (changed, seen) = watch::channel(());
+    (Player::new(Terminal { settings, changed }), seen)
+}
+
+fn phase_text(v: &SessionView) -> String {
+    match v.phase {
+        Phase::SyncingMods => "Syncing mods and settings".into(),
+        Phase::SyncingWorlds => "Syncing worlds and maps".into(),
+        Phase::WaitingForGame => format!("Ready. Start \"{}\" in {}.", v.name, v.launcher),
+        Phase::Playing => "Playing. Leave this running; it uploads when you quit the game.".into(),
+        Phase::Uploading => "Uploading".into(),
+        Phase::Done => "Done.".into(),
+        Phase::NeedsAnswer | Phase::Failed | Phase::UploadFailed => String::new(),
+    }
+}
+
+fn print_question(q: &Question) {
+    match q {
+        Question::Choice(c) => {
+            if let Some(v) = &c.versions {
+                println!("\"{}\" on the server is for Minecraft {}, this instance is {}.", c.pack, v.server, v.here);
+                println!("Change the instance in the launcher and try again, or use one of these:");
+            } else {
+                println!("This instance and \"{}\" on the server have different mods.", c.pack);
+            }
+            for (what, list) in [("Only here", &c.only_here), ("Only on the server", &c.only_server)] {
+                if !list.is_empty() {
+                    println!("{what} ({}):", list.len());
+                    list.iter().for_each(|f| println!("  {f}"));
+                }
+            }
+            if c.versions.is_none() {
+                println!("--mods server    use the server's mods; yours move to a backup");
+            }
+            println!("--mods local     use this computer's mods, on all computers");
+            println!("--mods separate  make this instance a pack of its own");
+        }
+        Question::Missing { files } => {
+            println!("These mods can't be downloaded automatically. Put them into the instance and try again:");
+            files.iter().for_each(|f| println!("  {f}"));
+            println!("--mods without-missing  go on without them");
+        }
+        Question::Failed { error } => {
+            println!("Mods could not be synced: {error}");
+            println!("--mods skip  leave mods and settings alone this time");
+        }
+    }
+}
+
+/// Run one session and print what happens.
+async fn session(settings: Settings, inst: &Instance, mode: Mode, answers: Answers) -> Result<()> {
+    let key = instance_key(inst);
+    let (player, mut changed) = player(settings);
+    let mut answer = answers.mods.map(|m| match m {
+        ModsAnswer::Server => Answer::Server,
+        ModsAnswer::Local => Answer::Local,
+        ModsAnswer::Separate => Answer::Separate,
+        ModsAnswer::WithoutMissing => Answer::WithoutMissing,
+        ModsAnswer::Skip => Answer::SkipMods,
+    });
+    player.start(&key, mode)?;
+    let (mut notes, mut said) = (0, String::new());
+    loop {
+        let Some(v) = player.sessions().pop() else { return Ok(()) };
+        for n in v.notes.iter().skip(notes) {
+            println!("  {n}");
+        }
+        notes = v.notes.len();
+        let now = v.progress.clone().unwrap_or_else(|| phase_text(&v));
+        if now != said && !now.is_empty() {
+            println!("{now}");
+            said = now;
+        }
+        match v.phase {
+            Phase::Done => return Ok(()),
+            Phase::Failed | Phase::UploadFailed => bail!(v.error.unwrap_or_else(|| "stopped".into())),
+            Phase::NeedsAnswer => match (&v.question, answer.take()) {
+                (Some(_), Some(a)) => player.answer(&key, a)?,
+                (Some(q), None) => {
+                    print_question(q);
+                    std::process::exit(2);
+                }
+                (None, unused) => {
+                    answer = unused;
+                    let Some(r) = resolution(answers.resolve) else {
+                        for c in &v.conflicts {
+                            println!("{} changed here and on another computer. Nothing was overwritten.", c.world);
+                        }
+                        println!("--resolve keep-server  yours moves to a backup");
+                        println!("--resolve keep-local   the server's copy is saved as a backup");
+                        player.cancel(&key).await?;
+                        std::process::exit(2);
+                    };
+                    for c in &v.conflicts {
+                        player.resolve(&key, &c.world, r).await?;
+                    }
+                }
+            },
+            _ => {}
+        }
+        tokio::select! {
+            r = changed.changed() => r?,
+            _ = tokio::signal::ctrl_c() => {
+                if let Err(e) = player.cancel(&key).await {
+                    eprintln!("{e} Press Ctrl+C again to stop without uploading.");
+                    tokio::signal::ctrl_c().await?;
+                }
+                std::process::exit(130);
+            }
+        }
+    }
+}
+
 async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
-    let state_path = SyncState::default_path();
-    let mut state = SyncState::load(&state_path)?;
+    let data = data_dir();
+    let quiet = |_: String| {};
+    let say = |text: String| eprintln!("{text}");
     match cmd {
+        Cmd::Pair { code } => {
+            let code = match code {
+                Some(c) => c,
+                None => {
+                    eprintln!("Paste the line that `mcsync-server pair` printed and press Enter:");
+                    let mut line = String::new();
+                    std::io::stdin().lock().read_line(&mut line)?;
+                    line
+                }
+            };
+            let p = pairing::pair(&code).await?;
+            println!("Connected to {} as '{}'.", p.server_url, p.device);
+        }
         Cmd::Detect { json } => {
             let launchers = launcher::detect(&settings.launchers);
             let mut report = Vec::new();
@@ -299,144 +432,85 @@ async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
                 println!("No launchers detected.");
             }
         }
-        Cmd::Export { inst, pack: slug, out, commit } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            let slug = slug.map(|s| slugify(&s)).unwrap_or_else(|| pack_slug(&state, &instance));
-            let repo = if out.is_none() { Some(open_repo(&settings)?) } else { None };
-            let dir = match (&out, &repo) {
-                (Some(o), _) => o.clone(),
-                (None, Some(r)) => r.packs_dir().join(&slug),
-                _ => unreachable!(),
-            };
-            let resolver = Resolver::new(Secret::CurseForgeApiKey.get()?);
-            let report = pack::export_instance(&instance, &dir, &resolver).await?;
-            state.links.insert(instance_key(&instance), slug.clone());
-            state.save(&state_path)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if !report.manual.is_empty() {
-                eprintln!("{} mod(s) need manual download on other PCs (see 'manual').", report.manual.len());
+        Cmd::Packs => {
+            let (client, resolver) = (settings.connect()?, Resolver::new(None));
+            let packs = PackSync { client: &client, resolver: &resolver, data_dir: &data, progress: &quiet }.list().await?;
+            for p in &packs {
+                println!(
+                    "{}\t{} (mc {}, {}, {} mods, last change from {})",
+                    p.slug,
+                    p.name,
+                    p.mc_version.as_deref().unwrap_or("?"),
+                    p.loader,
+                    p.mods,
+                    p.updated_by.as_deref().unwrap_or("?")
+                );
             }
-            if let (true, Some(r)) = (commit, &repo) {
-                if r.commit_all(&format!("mcsync: export {slug}"))?.is_some() && r.has_remote() {
-                    r.push()?;
-                    println!("Committed and pushed.");
+            if packs.is_empty() {
+                println!("No packs on the server yet. `mcsync sync` uploads one.");
+            }
+        }
+        Cmd::Get { pack, target } => {
+            let l = find_launcher(&mut settings, &target)?;
+            let (player, _) = player(settings);
+            match player.install(&slugify(&pack), l.as_ref(), &say).await? {
+                Installed::Instance { instance, report } => {
+                    println!("Created \"{}\" in {}.", instance.name, l.label());
+                    report.notes().iter().for_each(|n| println!("  {n}"));
+                    if !report.missing.is_empty() {
+                        print_question(&Question::Missing { files: report.missing });
+                    }
+                }
+                Installed::ImportFile { path, manual } => {
+                    println!("Import this file in {}: {}", l.label(), path.display());
+                    if !manual.is_empty() {
+                        print_question(&Question::Missing { files: manual });
+                    }
                 }
             }
         }
-        Cmd::Import { target, pack: slug, name, pack_dir } => {
-            let l = find_launcher(&settings, &target)?;
-            let dir = match pack_dir {
-                Some(d) => d,
-                None => open_repo(&settings)?.packs_dir().join(slugify(&slug)),
-            };
-            let manifest = mcsync_core::manifest::Manifest::load(&dir)?;
-            let name = name.unwrap_or_else(|| manifest.name.clone());
-            let report = pack::install_pack(&dir, l.as_ref(), &name, &settings.export_dir, &http_client()).await?;
-            if let WriteOutcome::Created(i) = &report.outcome {
-                state.links.insert(instance_key(i), slugify(&slug));
-                state.save(&state_path)?;
-            }
-            println!("{}", serde_json::to_string_pretty(&report)?);
-            if let WriteOutcome::ImportFile { path } = &report.outcome {
-                println!("Import {} in {}.", path.display(), l.label());
-            }
+        Cmd::Play { inst, answers } => {
+            let instance = find_instance(&mut settings, &inst)?;
+            session(settings, &instance, Mode::Play, answers).await?;
         }
-        Cmd::Apply { inst, pack: slug } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            if !mcsync_core::process::find_game_processes(&instance.game_dir).is_empty() {
-                bail!("Minecraft is running from this instance; close it first");
-            }
-            let dir = open_repo(&settings)?.packs_dir().join(slugify(&slug));
-            let report = pack::apply_pack(&instance.game_dir, &dir, &http_client()).await?;
-            state.links.insert(instance_key(&instance), slugify(&slug));
-            state.save(&state_path)?;
-            println!("{}", serde_json::to_string_pretty(&report)?);
+        Cmd::Sync { inst, answers } => {
+            let instance = find_instance(&mut settings, &inst)?;
+            session(settings, &instance, Mode::Sync, answers).await?;
         }
-        Cmd::Mrpack { pack: slug, out } => {
-            let dir = open_repo(&settings)?.packs_dir().join(slugify(&slug));
-            write_mrpack(&dir, &out)?;
+        Cmd::Mrpack { pack, out } => {
+            let (client, resolver) = (settings.connect()?, Resolver::new(None));
+            let packs = PackSync { client: &client, resolver: &resolver, data_dir: &data, progress: &quiet };
+            write_mrpack(&packs.refresh_mirror(&slugify(&pack)).await?, &out)?;
             println!("Wrote {}", out.display());
         }
-        Cmd::Repo { cmd } => {
-            let repo = open_repo(&settings)?;
-            match cmd {
-                RepoCmd::Status => println!(
-                    "repo: {}\nremote: {}\ndirty: {}",
-                    repo.workdir().display(),
-                    settings.git_repo_url.as_deref().unwrap_or("(none)"),
-                    repo.is_dirty()?
-                ),
-                RepoCmd::Pull => println!("{}", serde_json::to_string(&repo.pull()?)?),
-                RepoCmd::Push { message } => {
-                    repo.commit_all(&message)?;
-                    repo.push()?;
-                    println!("Pushed.");
-                }
-            }
-        }
         Cmd::Worlds => {
-            let client = sync_client(&settings)?;
-            println!("{}", serde_json::to_string_pretty(&client.list_worlds().await?)?);
+            println!("{}", serde_json::to_string_pretty(&settings.connect()?.list_worlds().await?)?);
         }
-        Cmd::PushWorld { inst, world, resolve, keep_lock } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            let client = sync_client(&settings)?;
-            let w = WorldRef { game_dir: &instance.game_dir, world: &world, id: world::world_id(&pack_slug(&state, &instance), &world) };
-            client.lock(&w.id).await?;
-            let result = sync::push_world(&client, &mut state, &w, choice(resolve)).await;
-            state.save(&state_path)?;
-            if !keep_lock {
-                client.unlock(&w.id).await?;
-            }
-            print_outcome(&result?)?;
+        Cmd::PushWorld { inst, world, resolve } => {
+            let key = instance_key(&find_instance(&mut settings, &inst)?);
+            print_outcome(&player(settings).0.upload_world(&key, &world, resolution(resolve)).await?)?;
         }
-        Cmd::PullWorld { inst, world, resolve, lock } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            if !mcsync_core::process::find_game_processes(&instance.game_dir).is_empty() {
-                bail!("Minecraft is running from this instance; close it first");
-            }
-            let client = sync_client(&settings)?;
-            let w = WorldRef { game_dir: &instance.game_dir, world: &world, id: world::world_id(&pack_slug(&state, &instance), &world) };
-            if lock {
-                client.lock(&w.id).await?;
-            }
-            let result = sync::pull_world(&client, &mut state, &w, choice(resolve)).await;
-            state.save(&state_path)?;
-            print_outcome(&result?)?;
-        }
-        Cmd::Unlock { inst, world } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            let client = sync_client(&settings)?;
-            client.unlock(&world::world_id(&pack_slug(&state, &instance), &world)).await?;
-            println!("Unlocked.");
+        Cmd::PullWorld { inst, world, resolve } => {
+            let key = instance_key(&find_instance(&mut settings, &inst)?);
+            print_outcome(&player(settings).0.download_world(&key, &world, resolution(resolve)).await?)?;
         }
         Cmd::Maps { inst } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            let pack = pack_slug(&state, &instance);
+            let instance = find_instance(&mut settings, &inst)?;
+            let pack = SyncState::load(&SyncState::default_path())?.slug_for(&instance);
             for item in maps::list_map_items(&instance.game_dir, &settings.maps) {
                 println!("{}\t{}\t{}", item.label(), item.id(&pack), item.dir.display());
             }
-            if let Ok(client) = sync_client(&settings) {
-                println!("\nOn the server:\n{}", serde_json::to_string_pretty(&client.list_maps().await?)?);
+            if let Ok(client) = settings.connect() {
+                println!("\nOn the server:\n{}", serde_json::to_string_pretty(&client.list_sets(Store::Maps).await?)?);
             }
         }
         Cmd::SyncMaps { inst, item } => {
-            let (_, instance) = find_instance(&settings, &inst)?;
-            if !mcsync_core::process::find_game_processes(&instance.game_dir).is_empty() {
-                bail!("Minecraft is running from this instance; close it first so the map mod doesn't overwrite merged files");
+            let key = instance_key(&find_instance(&mut settings, &inst)?);
+            let reports = player(settings).0.sync_maps(&key, item.as_deref()).await?;
+            if reports.is_empty() {
+                bail!("no map data found; see `mcsync config show` for the folders");
             }
-            let client = sync_client(&settings)?;
-            let pack = pack_slug(&state, &instance);
-            let items: Vec<_> = maps::list_map_items(&instance.game_dir, &settings.maps)
-                .into_iter()
-                .filter(|i| item.as_deref().is_none_or(|n| i.name == n))
-                .collect();
-            if items.is_empty() {
-                bail!("no map data found (looked in {:?}); see `mcsync config show` for map roots", settings.maps);
-            }
-            for it in items {
-                let id = it.id(&pack);
-                let r = maps::sync_map(&client, &it, &id, &maps::MapPaths::default_for(&id)).await?;
+            for r in reports {
                 println!(
                     "{}: revision {}, {} downloaded, {} uploaded, {} waypoint files merged",
                     r.label, r.revision, r.downloaded, r.uploaded, r.merged

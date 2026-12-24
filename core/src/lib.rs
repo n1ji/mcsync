@@ -19,6 +19,7 @@ pub mod process;
 pub mod resolve;
 pub mod scope;
 pub mod state;
+pub mod status;
 pub mod sync;
 pub mod world;
 
