@@ -154,7 +154,7 @@ pub struct PackInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Installed {
-    Instance { instance: Instance, report: Report },
+    Instance { instance: Box<Instance>, report: Report },
     /// The launcher has to import this file.
     ImportFile { path: PathBuf, manual: Vec<String> },
 }
@@ -669,7 +669,7 @@ impl PackSync<'_> {
             return Err(Error::Invalid(format!("{} did not create an instance", launcher.label())));
         };
         match self.sync(&instance, slug, &[], Some(Pick::Server)).await? {
-            Outcome::Synced(report) => Ok(Installed::Instance { instance, report }),
+            Outcome::Synced(report) => Ok(Installed::Instance { instance: Box::new(instance), report }),
             Outcome::NeedsChoice(_) => Err(Error::Invalid("the new instance does not match the pack".into())),
         }
     }

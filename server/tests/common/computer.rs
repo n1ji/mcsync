@@ -80,7 +80,7 @@ impl Computer {
 
     pub async fn get(&self) -> (Instance, Report) {
         match self.sync_engine().install(&self.slug, &self.launcher, &self.data).await.unwrap() {
-            Installed::Instance { instance, report } => (instance, report),
+            Installed::Instance { instance, report } => (*instance, report),
             other => panic!("{other:?}"),
         }
     }

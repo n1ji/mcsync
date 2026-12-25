@@ -30,3 +30,6 @@ curseforge-api-key*
 Thumbs.db
 .idea/
 .vscode/
+
+# Screenshots of the walkthrough
+/app/e2e/shots/

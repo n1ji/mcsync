@@ -31,5 +31,9 @@ directories = "6"
 sysinfo = "0.33"
 url = "2"
 
+# Without this, the Mac app would need the OpenSSL from Homebrew.
+[target.'cfg(target_os = "macos")'.dependencies]
+git2 = { version = "0.20", features = ["vendored-libgit2", "vendored-openssl"] }
+
 [dev-dependencies]
 pretty_assertions = "1"

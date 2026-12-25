@@ -1,0 +1,204 @@
+# Pull requests: tests, the server in Docker, and installers to try out.
+# A tag like v0.1.0: the same, then a release with the installers.
+name: Build
+
+on:
+  pull_request:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15, ubuntu-24.04]
+    env:
+      # The desktop app is for Windows and Mac only.
+      EXCLUDE: ${{ startsWith(matrix.os, 'ubuntu') && '--exclude mcsync-app' || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+      - name: Check and build the screen
+        working-directory: app
+        run: npm ci && npm run build
+      - name: Lint
+        run: cargo clippy --workspace $EXCLUDE --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace $EXCLUDE --locked
+
+  server:
+    name: Server in Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the files
+        run: shellcheck setup.sh && docker compose --profile tunnel config --quiet
+      - name: Set it up like the README says
+        run: |
+          # Once like someone who presses Enter, once without a terminal.
+          printf '\n' | script --quiet --return --command ./setup.sh /dev/null | tee one.txt
+          ./setup.sh </dev/null | tee two.txt
+      - name: Connect two computers, before and after a restart
+        run: |
+          whoami() { curl -fsS localhost:8080/v1/whoami -H "Authorization: Bearer $1" | jq -r .device; }
+          pair() {
+            code=$(sed -n 's/.*localhost:8080#\([A-Z0-9-]*\).*/\1/p' "$1.txt" | tr -d -)
+            curl -fsS localhost:8080/v1/pair --json "{\"code\":\"$code\",\"device\":\"$1\"}" | jq -r .token
+          }
+          one=$(pair one)
+          two=$(pair two)
+          test "$(whoami "$one")" = one
+          docker compose restart
+          docker compose up -d --wait
+          test "$(whoami "$one") $(whoami "$two")" = "one two"
+      - name: Show the log
+        if: failure()
+        run: docker compose logs
+
+  installers:
+    name: Installer (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-2025
+            args: ""
+          - name: mac
+            os: macos-15
+            args: --target universal-apple-darwin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: Install the Mac targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: The tag has to be the version of the app
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "mcsync-app").version')
+          test "$GITHUB_REF_NAME" = "v$version"
+      - name: Build the installer
+        working-directory: app
+        run: npm ci && npx tauri build ${{ matrix.args }}
+      - name: Build the command-line tool and the server for the check
+        run: cargo build --release --locked -p mcsync-cli -p mcsync-server
+
+      - name: Install it and click through it (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          mkdir installers
+          cp target/release/bundle/nsis/*-setup.exe installers/mcsync-windows-setup.exe
+          MSYS_NO_PATHCONV=1 installers/mcsync-windows-setup.exe /S
+          node app/e2e/run.mjs target/release "$LOCALAPPDATA/mcsync/mcsync-app.exe"
+
+      - name: Install it and start it (Mac)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p installers app/e2e/shots
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg installers/mcsync-mac.dmg
+          hdiutil attach installers/mcsync-mac.dmg -mountpoint "$RUNNER_TEMP/dmg" -nobrowse -quiet
+          cp -R "$RUNNER_TEMP/dmg/mcsync.app" /Applications/
+          hdiutil detach "$RUNNER_TEMP/dmg" -quiet
+
+          app=/Applications/mcsync.app/Contents/MacOS/mcsync-app
+          codesign --verify --deep --strict --verbose=2 /Applications/mcsync.app
+          lipo "$app" -verify_arch arm64 x86_64
+          if otool -L "$app" | grep -E '/opt/homebrew|/usr/local'; then
+            echo "The app needs libraries that other Macs don't have."
+            exit 1
+          fi
+
+          open /Applications/mcsync.app
+          sleep 15
+          screencapture -x app/e2e/shots/mac.png
+          pgrep -lf "$app"
+
+          # Pairing stores the login in the Mac's keychain.
+          export MCSYNC_CONFIG_DIR="$RUNNER_TEMP/config" MCSYNC_DATA_DIR="$RUNNER_TEMP/data"
+          target/release/mcsync-server --data "$RUNNER_TEMP/server" serve --bind 127.0.0.1:18080 &
+          sleep 2
+          code=$(target/release/mcsync-server --data "$RUNNER_TEMP/server" pair --url http://127.0.0.1:18080 | grep -o 'http.*')
+          target/release/mcsync pair "$code"
+          target/release/mcsync packs
+          kill %1
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-${{ matrix.name }}
+          path: installers/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: screenshots-${{ matrix.name }}
+          path: app/e2e/shots/*
+
+  release:
+    name: Release
+    if: github.ref_type == 'tag'
+    needs: [test, server, installers]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: files
+      - name: Publish
+        working-directory: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cat >../notes.md <<TEXT
+          - **Windows:** mcsync-windows-setup.exe
+          - **Mac (Apple chip or Intel):** mcsync-mac.dmg
+
+          The apps are not signed by Microsoft or Apple, so both systems warn you the first time.
+          [What to click, and how to set up the server](https://github.com/$GITHUB_REPOSITORY#setup)
+          TEXT
+          sha256sum -- * >SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "mcsync ${GITHUB_REF_NAME#v}" --notes-file ../notes.md -- *
