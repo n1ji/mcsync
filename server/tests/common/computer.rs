@@ -43,7 +43,7 @@ impl Computer {
 
     /// An instance called "My Pack" made by hand in the launcher.
     pub fn make_instance(&self, mods: &[&str]) -> Instance {
-        let dir = self.launcher.instances_dir().join("My Pack");
+        let dir = self.launcher.data_dir().join("instances").join("My Pack");
         std::fs::create_dir_all(dir.join("minecraft/mods")).unwrap();
         std::fs::write(dir.join("instance.cfg"), "[General]\nname=My Pack\n").unwrap();
         let inst = |mc: &str| write_versions(&dir, mc, "0.15.11");

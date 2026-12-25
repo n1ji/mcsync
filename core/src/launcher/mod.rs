@@ -213,10 +213,43 @@ pub(crate) fn parse_ini(text: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Read a value the way Qt wrote it: `\` before special characters, and
+/// quotes around the whole value if it needs them.
 fn unquote(v: &str) -> String {
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        v[1..v.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\")
-    } else {
-        v.to_string()
+    let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => match chars.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some(c) => c,
+                None => break,
+            },
+            c => c,
+        });
+    }
+    out
+}
+
+/// The opposite of [`unquote`]. Without quotes, Qt takes `a, b` for a list.
+pub(crate) fn quote(v: &str) -> String {
+    format!("\"{}\"", v.replace(['\r', '\n'], " ").replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_values_survive_a_round_trip() {
+        for name in ["Plain", "One, two; three=3", r#"The "best" C:\pack"#, " spaces ", "Äöü 🎮"] {
+            let ini = parse_ini(&format!("[General]\nname={}\n", quote(name)));
+            assert_eq!(ini["name"], name);
+        }
+        // Prism only adds the quotes when a value needs them.
+        let ini = parse_ini("a=[\\\"D:/x\\\"]\nb=D:\\\\x\nc=\"\nd=\\");
+        assert_eq!((&*ini["a"], &*ini["b"], &*ini["c"], &*ini["d"]), ("[\"D:/x\"]", "D:\\x", "\"", ""));
     }
 }

@@ -27,7 +27,8 @@ fn fixture(name: &str) -> (tempfile::TempDir, PathBuf) {
 fn make_modrinth_db(dir: &Path) {
     let c = rusqlite::Connection::open(dir.join("app.db")).unwrap();
     c.execute_batch(
-        "CREATE TABLE instances (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+        "PRAGMA journal_mode = WAL; -- like the app
+         CREATE TABLE instances (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE,
             applied_content_set_id TEXT, install_stage TEXT, name TEXT NOT NULL);
          CREATE TABLE instance_content_sets (id TEXT PRIMARY KEY, instance_id TEXT,
             name TEXT, game_version TEXT NOT NULL, loader TEXT NOT NULL, loader_version TEXT);
@@ -61,6 +62,9 @@ fn pinecone_uses_relocated_instance_dir_and_dot_minecraft() {
     let (_t, dir) = fixture("pinecone");
     let renamed = dir.with_file_name("PineconeMC");
     std::fs::rename(&dir, &renamed).unwrap();
+    // Left over from before the launcher was called PineconeMC.
+    std::fs::rename(renamed.join("prismlauncher.cfg"), renamed.join("pineconemc.cfg")).unwrap();
+    std::fs::write(renamed.join("prismlauncher.cfg"), "[General]\nInstanceDir=old\n").unwrap();
     let l = PrismLauncher::open(&renamed).unwrap();
     assert_eq!(l.label(), "PineconeMC");
     let list = l.list_instances().unwrap();
@@ -68,6 +72,60 @@ fn pinecone_uses_relocated_instance_dir_and_dot_minecraft() {
     assert_eq!(list[0].loader.kind, LoaderKind::Forge);
     assert!(list[0].game_dir.ends_with(".minecraft"));
     assert!(list[0].root.starts_with(renamed.join("custom-instances")));
+}
+
+#[test]
+fn prism_prefers_minecraft_over_dot_minecraft() {
+    let (_t, dir) = fixture("prism");
+    let root = dir.join("instances/Fabric Pack");
+    std::fs::create_dir_all(root.join(".minecraft/mods")).unwrap();
+    let l = PrismLauncher::open(&dir).unwrap();
+    assert_eq!(l.read_instance("Fabric Pack").unwrap().game_dir, root.join("minecraft"));
+}
+
+#[test]
+fn prism_looks_in_additional_folders() {
+    let (_t, dir) = fixture("prism");
+    let more = dir.with_file_name("other drive");
+    let add = |id: &str, name: &str| {
+        std::fs::create_dir_all(more.join(id).join("minecraft")).unwrap();
+        std::fs::write(more.join(id).join("instance.cfg"), format!("[General]\nname={name}\n")).unwrap();
+    };
+    add("Second", r#""Second, \"best\" pack""#);
+    add("Fabric Pack", "Same folder name");
+    let list = serde_json::json!([more, dir.join("missing")]).to_string().replace('\\', r"\\").replace('"', "\\\"");
+    std::fs::write(dir.join("prismlauncher.cfg"), format!("[General]\nAdditionalInstanceDirs=\"{list}\"\n")).unwrap();
+
+    let l = PrismLauncher::open(&dir).unwrap();
+    let names: Vec<_> = l.list_instances().unwrap().into_iter().map(|i| i.name).collect();
+    assert_eq!(names, ["Fabric Pack", "Second, \"best\" pack"]);
+    assert_eq!(l.read_instance("Second").unwrap().root, more.join("Second"));
+    assert!(l.read_instance("Fabric Pack").unwrap().root.starts_with(&dir));
+}
+
+#[test]
+fn modrinth_finds_moved_instances() {
+    let (_t, dir) = fixture("modrinth");
+    make_modrinth_db(&dir);
+    let c = rusqlite::Connection::open(dir.join("app.db")).unwrap();
+    c.execute_batch("CREATE TABLE settings (id INTEGER PRIMARY KEY, custom_dir TEXT NULL);").unwrap();
+    let set = |path: &Path| {
+        c.execute("INSERT OR REPLACE INTO settings VALUES (0, ?1)", [path.to_str().unwrap()]).unwrap();
+    };
+
+    // The app stores its normal folder there too.
+    set(&dir.join("."));
+    let i = ModrinthApp::open(&dir).unwrap().read_instance("create").unwrap();
+    assert_eq!(i.root.display().to_string(), dir.join("profiles").join("create").display().to_string());
+
+    let moved = dir.with_file_name("other drive");
+    std::fs::create_dir(&moved).unwrap();
+    set(&moved);
+    assert!(ModrinthApp::open(&dir).is_none(), "not there, for example an unplugged drive");
+    std::fs::rename(dir.join("profiles"), moved.join("profiles")).unwrap();
+    let i = ModrinthApp::open(&dir).unwrap().read_instance("create").unwrap();
+    assert_eq!((i.name.as_str(), i.mc_version.as_deref()), ("Create Mod", Some("1.20.1")));
+    assert_eq!(i.game_dir, moved.join("profiles/create"));
 }
 
 #[test]

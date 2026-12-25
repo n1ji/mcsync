@@ -68,7 +68,7 @@ mcsync never syncs account files, logs, crash reports, caches or screenshots.
 
 ## If something isn't found
 
-So far mcsync has only been tested with made-up launcher folders and a pretend Minecraft. The folders below come from how the launchers and map mods usually do it, and nobody has checked them on a real install yet. If a launcher or a map doesn't show up, open **Settings > Advanced** and enter the folder there.
+So far mcsync has only been tested with made-up launcher folders and a pretend Minecraft. The folders below come from the code of the launchers and from how the map mods usually do it, and nobody has checked them on a real install yet. If you told Prism, PineconeMC or the Modrinth App to keep your instances somewhere else, mcsync finds them there too. If a launcher or a map still doesn't show up, or if you moved the CurseForge folder (its code isn't public, so I had to guess a bit there), open **Settings > Advanced** and enter the folder there.
 
 | | Windows | Mac |
 | --- | --- | --- |
