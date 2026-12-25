@@ -19,6 +19,7 @@ use futures_util::{FutureExt, StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -277,7 +278,15 @@ impl<H: Host> Player<H> {
         upload: bool,
         resolution: Option<Resolution>,
     ) -> Result<Outcome> {
-        let w = WorldRef { game_dir: &ctx.inst.game_dir, world: name, id: world::world_id(slug, name) };
+        let (session, shown) = (instance_key(&ctx.inst), AtomicU64::new(0));
+        let progress = |done: u64, total: u64| {
+            let percent = done * 100 / total.max(1);
+            if shown.swap(percent, Ordering::Relaxed) != percent {
+                self.progress(&session, format!("{} {name}: {percent}%", if upload { "Uploading" } else { "Downloading" }));
+            }
+        };
+        let id = world::world_id(slug, name);
+        let w = WorldRef { game_dir: &ctx.inst.game_dir, world: name, id, progress: &progress };
         // Work on a copy, so the state file stays free during the transfer.
         let mut state = self.state()?;
         let out = if upload {

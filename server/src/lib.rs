@@ -55,10 +55,33 @@ pub struct AppState {
     pub sets_gate: std::sync::Mutex<()>,
 }
 
+/// Unfinished world uploads are kept for a day, so they can go on.
+const KEEP_UPLOADS: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Delete what is left of uploads nobody finished.
+fn drop_old_uploads(data_dir: &std::path::Path) {
+    let files = |dir: &std::path::Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    for world in files(&data_dir.join("uploads")) {
+        for part in files(&world) {
+            let modified = std::fs::metadata(&part).and_then(|m| m.modified());
+            if modified.is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEEP_UPLOADS)) {
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+        let _ = std::fs::remove_dir(&world); // only works if it is empty
+    }
+}
+
 pub fn app(cfg: Config) -> anyhow::Result<axum::Router> {
-    for dir in ["snapshots", "tmp", "maps", "packs"] {
+    // Nothing in here survives a restart.
+    let tmp = cfg.data_dir.join("tmp");
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    for dir in ["snapshots", "tmp", "uploads", "maps", "packs"] {
         std::fs::create_dir_all(cfg.data_dir.join(dir))?;
     }
+    drop_old_uploads(&cfg.data_dir);
     let db = Db::open(&cfg.data_dir.join("mcsync.db"))?;
     let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default(), sets_gate: Default::default() });
     Ok(routes::router(state))

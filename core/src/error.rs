@@ -25,6 +25,8 @@ pub enum Error {
     /// A proxy (Cloudflare) answered because the server itself did not.
     #[error("Your server can't be reached right now (error {0}). Check that it is running.")]
     Unavailable(u16),
+    #[error("the upload did not arrive in one piece; try again")]
+    Incomplete,
     #[error("server returned {status}: {body}")]
     Server { status: u16, body: String },
     #[error("json error: {0}")]
@@ -40,6 +42,11 @@ pub enum Error {
 }
 
 impl Error {
+    /// Worth another try in a moment.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Error::Http(_) | Error::Unavailable(_))
+    }
+
     /// The server can't be talked to at all; trying the next step is
     /// pointless.
     pub fn is_offline(&self) -> bool {

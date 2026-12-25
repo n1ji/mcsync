@@ -69,7 +69,8 @@ pub fn pack_world(world_dir: &Path, out: &Path) -> Result<()> {
     let enc = zstd::Encoder::new(file, 6).at(out)?.auto_finish();
     let mut tar = tar::Builder::new(enc);
     tar.follow_symlinks(false);
-    for e in walkdir::WalkDir::new(world_dir).min_depth(1).into_iter().filter_map(|e| e.ok()) {
+    // Sorted, so the same world always gives the same archive.
+    for e in walkdir::WalkDir::new(world_dir).min_depth(1).sort_by_file_name().into_iter().filter_map(|e| e.ok()) {
         let rel = e.path().strip_prefix(world_dir).expect("under world");
         if SKIP_FILES.contains(&e.file_name().to_string_lossy().as_ref()) {
             continue;

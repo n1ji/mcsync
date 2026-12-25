@@ -158,6 +158,7 @@ dialog form > h3, dialog details h3 { margin-top: 16px; }
 dialog h2 { font-size: 20px; }
 dialog label { display: grid; gap: 4px; }
 dialog label.check { display: flex; align-items: center; gap: 8px; }
+dialog .choices { max-width: none; }
 dialog details { margin-top: 16px; }
 dialog details[open] { display: grid; gap: 8px; }
 dialog details > :not(summary) + label { margin-top: 4px; }

@@ -193,3 +193,70 @@ async fn enforces_upload_limit_and_format() {
     assert_eq!(api.world(t, W).await["version"], 0);
     assert_eq!(std::fs::read_dir(srv.dir.path().join("tmp")).unwrap().count(), 0);
 }
+
+#[tokio::test]
+async fn uploads_in_parts_are_checked() {
+    use sha2::Digest;
+    let srv = common::start(|c| c.max_upload_bytes = 1000).await;
+    let api = Api::new(&srv.url);
+    let (laptop, mac) = (&srv.tokens[0], &srv.tokens[1]);
+    let data: Vec<u8> = [0x28, 0xB5, 0x2F, 0xFD].into_iter().chain(0..=255).collect();
+    let sha = hex::encode(sha2::Sha256::digest(&data));
+    let part = async |tok: &str, id: &str, sha: &str, offset: u64, body: &[u8]| {
+        let url = format!("{}/v1/worlds/{id}/parts/{sha}?offset={offset}", srv.url);
+        err(api.http.put(url).bearer_auth(tok).body(body.to_vec()).send().await.unwrap()).await
+    };
+    let finish = async |sha: &str| {
+        let url = format!("{}/v1/worlds/{W}/snapshot?base_version=0&sha256={sha}", srv.url);
+        err(api.http.put(url).bearer_auth(laptop).send().await.unwrap()).await
+    };
+    let uploads = srv.dir.path().join("uploads");
+
+    // Only with the lock, and only with a proper name.
+    assert_eq!(part(laptop, W, &sha, 0, &data).await.1["error"], "lock_required");
+    api.lock(laptop, W).await;
+    assert_eq!(part(mac, W, &sha, 0, &data).await.1["error"], "locked");
+    assert_eq!(part("mcs_wrong", W, &sha, 0, &data).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(part(laptop, W, "..%2F..%2Fx", 0, &data).await.1["error"], "invalid_sha");
+    assert_eq!(part(laptop, W, &sha.to_uppercase(), 0, &data).await.1["error"], "invalid_sha");
+    assert_eq!(part(laptop, "..%2Fetc", &sha, 0, &data).await.1["error"], "invalid_world_id");
+    assert_eq!(std::fs::read_dir(&uploads).unwrap().count(), 0);
+
+    // Parts have to fit together; repeating one is fine.
+    assert_eq!(part(laptop, W, &sha, 10, &data[10..]).await.1["have"], 0);
+    assert_eq!(part(laptop, W, &sha, 0, &data[..100]).await.1["have"], 100);
+    assert_eq!(part(laptop, W, &sha, 200, &data[200..]).await, (StatusCode::CONFLICT, serde_json::json!({ "error": "incomplete", "have": 100 })));
+    assert_eq!(part(laptop, W, &sha, 0, &data[..100]).await.1["have"], 100);
+    assert_eq!(part(laptop, W, &sha, 100, &data[100..]).await.1["have"], 260);
+    assert_eq!(finish(&sha).await.1["version"], 1);
+    assert_eq!(api.pull(mac, W, None).await.bytes().await.unwrap(), data);
+
+    // Too much, damaged, or not an archive.
+    let other = hex::encode(sha2::Sha256::digest(b"other"));
+    assert_eq!(part(laptop, W, &other, 0, &[0; 1001]).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    let url = format!("{}/v1/worlds/{W}/snapshot?base_version=1&sha256={other}", srv.url);
+    let r = err(api.http.put(&url).bearer_auth(laptop).send().await.unwrap()).await;
+    assert_eq!(r, (StatusCode::CONFLICT, serde_json::json!({ "error": "incomplete", "have": 0 })));
+    assert_eq!(part(laptop, W, &other, 0, b"other").await.1["have"], 5);
+    let r = err(api.http.put(&url).bearer_auth(laptop).send().await.unwrap()).await;
+    assert_eq!(r.1["error"], "not_zstd");
+    assert_eq!(api.world(mac, W).await["version"], 1);
+}
+
+#[tokio::test]
+async fn unfinished_uploads_are_deleted_after_a_day() {
+    let srv = common::start(|_| {}).await;
+    let api = Api::new(&srv.url);
+    let uploads = srv.dir.path().join("uploads");
+    for (world, hours) in [("old", 25), ("recent", 23)] {
+        std::fs::create_dir_all(uploads.join(world)).unwrap();
+        let f = std::fs::File::create(uploads.join(world).join("x.part")).unwrap();
+        f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600)).unwrap();
+    }
+    api.lock(&srv.tokens[0], W).await;
+    let url = format!("{}/v1/worlds/{W}/parts/{}?offset=0", srv.url, "a".repeat(64));
+    assert_eq!(api.http.put(url).bearer_auth(&srv.tokens[0]).body("x").send().await.unwrap().status(), StatusCode::OK);
+    let mut left: Vec<_> = std::fs::read_dir(&uploads).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    assert_eq!(left, [W, "recent"]);
+}

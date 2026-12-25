@@ -3,7 +3,9 @@
 pub mod computer;
 
 use axum::extract::{Path as UrlPath, State};
+use axum::body::Body;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use mcsync_core::hashing::hash_bytes;
@@ -127,5 +129,75 @@ impl ModHost {
 
     pub fn resolver(&self) -> Resolver {
         Resolver::with_endpoints(&self.url, "http://127.0.0.1:9", None).with_download_mirror(&self.url)
+    }
+}
+
+/// What a [`Proxy`] does with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weather {
+    Fine,
+    /// The request never reaches the server.
+    Lost,
+    /// Only the first half of the body reaches the server.
+    Cut,
+    /// The server does it, but the answer gets lost.
+    NoAnswer,
+}
+
+pub type Forecast = Arc<dyn Fn(&str, usize) -> Weather + Send + Sync>;
+
+/// Stands in for Cloudflare: limits the size of requests and has bad
+/// moments. The forecast gets `METHOD /path` and the number of the request.
+pub struct Proxy {
+    pub url: String,
+    /// `METHOD /path` and body size of every request so far.
+    pub seen: Arc<Mutex<Vec<(String, usize)>>>,
+}
+
+impl Proxy {
+    pub async fn start(upstream: &str, max_body: usize, forecast: Forecast) -> Proxy {
+        let seen: Arc<Mutex<Vec<(String, usize)>>> = Arc::default();
+        let (log, upstream, http) = (seen.clone(), upstream.to_string(), reqwest::Client::new());
+        let handler = move |req: axum::extract::Request| {
+            let (log, upstream, http, forecast) = (log.clone(), upstream.clone(), http.clone(), forecast.clone());
+            async move {
+                let (parts, body) = req.into_parts();
+                let mut body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let what = format!("{} {}", parts.method, parts.uri.path());
+                let n = {
+                    let mut log = log.lock().unwrap();
+                    log.push((what.clone(), body.len()));
+                    log.len()
+                };
+                let gateway_error = |code| (StatusCode::from_u16(code).unwrap(), "<html>cloudflare</html>").into_response();
+                if body.len() > max_body {
+                    return gateway_error(413);
+                }
+                let weather = forecast(&what, n);
+                match weather {
+                    Weather::Lost => return gateway_error(530),
+                    Weather::Cut => body = body.slice(..body.len() / 2),
+                    Weather::Fine | Weather::NoAnswer => {}
+                }
+                let mut out = http.request(parts.method, format!("{upstream}{}", parts.uri)).body(body);
+                for (name, value) in parts.headers.iter().filter(|(n, _)| !["host", "content-length"].contains(&n.as_str())) {
+                    out = out.header(name, value);
+                }
+                let resp = out.send().await.unwrap();
+                let mut back = Response::builder().status(resp.status());
+                for (name, value) in resp.headers().iter().filter(|(n, _)| *n != "transfer-encoding") {
+                    back = back.header(name, value);
+                }
+                let data = resp.bytes().await.unwrap();
+                match weather {
+                    Weather::Cut | Weather::NoAnswer => gateway_error(502),
+                    _ => back.body(Body::from(data)).unwrap(),
+                }
+            }
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, Router::new().fallback(handler)).await });
+        Proxy { url, seen }
     }
 }

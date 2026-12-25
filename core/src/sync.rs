@@ -7,7 +7,7 @@
 //! downloaded to local backups, and the server keeps it in history).
 
 use crate::blocking;
-use crate::client::{Snapshot, SyncClient, WorldInfo};
+use crate::client::{Progress, Snapshot, SyncClient, WorldInfo};
 use crate::error::{Error, Result};
 use crate::state::{now, world_key, SyncState, WorldState};
 use crate::world;
@@ -47,6 +47,8 @@ pub struct WorldRef<'a> {
     pub world: &'a str,
     /// Server id (see [`world::world_id`]).
     pub id: String,
+    /// Told how far the transfer is.
+    pub progress: Progress<'a>,
 }
 
 impl WorldRef<'_> {
@@ -104,7 +106,7 @@ fn temp_file() -> Result<tempfile::NamedTempFile> {
 
 async fn download_and_install(client: &SyncClient, state: &mut SyncState, w: &WorldRef<'_>) -> Result<Outcome> {
     let tmp = temp_file()?;
-    let snapshot = client.pull(&w.id, None, tmp.path()).await?;
+    let snapshot = client.pull(&w.id, None, tmp.path(), w.progress).await?;
     let (saves, name) = (w.saves(), w.world.to_string());
     let backup = blocking(move || world::install_world(tmp.path(), &saves, &name)).await??;
     let Snapshot { version, sha256 } = snapshot;
@@ -114,7 +116,7 @@ async fn download_and_install(client: &SyncClient, state: &mut SyncState, w: &Wo
 
 async fn stash_server_copy(client: &SyncClient, w: &WorldRef<'_>, version: u64) -> Result<PathBuf> {
     let tmp = temp_file()?;
-    client.pull(&w.id, Some(version), tmp.path()).await?;
+    client.pull(&w.id, Some(version), tmp.path(), w.progress).await?;
     let (saves, name) = (w.saves(), w.world.to_string());
     blocking(move || world::stash_archive(&saves, &name, tmp.path(), &format!("server-v{version}"))).await?
 }
@@ -197,7 +199,7 @@ pub async fn push_world(
         Ok::<_, Error>(tmp)
     })
     .await??;
-    let Snapshot { version, sha256 } = client.push(&w.id, tmp.path(), Some(server_version), force).await?;
+    let Snapshot { version, sha256 } = client.push(&w.id, tmp.path(), Some(server_version), force, w.progress).await?;
     record(state, w, version, sha256, Some(fingerprint));
     Ok(Outcome::Pushed { version, server_backup })
 }
@@ -273,7 +275,7 @@ mod tests {
     #[test]
     fn a_version_number_alone_is_not_a_base() {
         let dir = Path::new("game");
-        let w = WorldRef { game_dir: dir, world: "World", id: "pack__world".into() };
+        let w = WorldRef { game_dir: dir, world: "World", id: "pack__world".into(), progress: &|_, _| {} };
         let info = |version, sha: &str| WorldInfo {
             id: w.id.clone(),
             version,

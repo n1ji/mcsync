@@ -1,13 +1,16 @@
 //! HTTP client for the mcsync server.
 
+use crate::blocking;
 use crate::error::{Error, IoContext, Result};
+use crate::files::sha256_file;
 use crate::resolve::{read_json, API_TIMEOUT, MAX_API_RESPONSE};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::Path;
-use tokio::io::AsyncWriteExt;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockInfo {
@@ -91,11 +94,24 @@ pub const MAX_BATCH: u64 = 2 * crate::files::BATCH_BYTES + 16 * 1024 * 1024;
 /// Largest world snapshot the client will download.
 pub const MAX_WORLD_DOWNLOAD: u64 = 16 * 1024 * 1024 * 1024;
 
+/// Bigger world archives are uploaded in parts of this size. Proxies limit
+/// the size of a request (Cloudflare's free plan to 100 MB), and an upload
+/// can go on where it stopped.
+const PART_BYTES: u64 = 16 * 1024 * 1024;
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Failures in a row before an upload is given up.
+const MAX_RETRIES: u32 = 5;
+
+/// Told how many bytes of how many have been transferred.
+pub type Progress<'a> = &'a (dyn Fn(u64, u64) + Send + Sync);
+
 #[derive(Clone)]
 pub struct SyncClient {
     http: reqwest::Client,
     base: url::Url,
     token: String,
+    part_bytes: u64,
+    retry_delay: Duration,
 }
 
 impl SyncClient {
@@ -109,7 +125,20 @@ impl SyncClient {
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
         }
-        Ok(SyncClient { http: crate::resolve::http_client(), base, token: token.to_string() })
+        Ok(SyncClient {
+            http: crate::resolve::http_client(),
+            base,
+            token: token.to_string(),
+            part_bytes: PART_BYTES,
+            retry_delay: Duration::from_secs(2),
+        })
+    }
+
+    /// For tests: smaller parts and less waiting.
+    pub fn with_parts(mut self, bytes: u64, retry_delay: Duration) -> Self {
+        self.part_bytes = bytes;
+        self.retry_delay = retry_delay;
+        self
     }
 
     fn url(&self, path: &str) -> url::Url {
@@ -154,6 +183,7 @@ impl SyncClient {
                     return Err(Error::Conflict { server: e.server_version.unwrap_or(0), base: e.base_version })
                 }
                 "unauthorized" => return Err(Error::Unauthorized),
+                "incomplete" => return Err(Error::Incomplete),
                 "invalid_code" => {
                     return Err(Error::Invalid(
                         "This pairing code is wrong, already used or expired. Make a new one on the server.".into(),
@@ -303,32 +333,106 @@ impl SyncClient {
 
     /// Upload a snapshot. `base` is the version the local copy came from;
     /// `force` overwrites a newer server version (the server keeps history).
-    pub async fn push(&self, id: &str, archive: &Path, base: Option<u64>, force: bool) -> Result<Snapshot> {
-        let file = tokio::fs::File::open(archive).await.at(archive)?;
-        let len = file.metadata().await.at(archive)?.len();
-        let stream = tokio_util_stream(file);
-        let mut url = self.world_url(id, "snapshot");
-        {
-            let mut q = url.query_pairs_mut();
-            q.append_pair("base_version", &base.unwrap_or(0).to_string());
-            if force {
-                q.append_pair("force", "true");
+    /// Survives short interruptions.
+    pub async fn push(
+        &self,
+        id: &str,
+        archive: &Path,
+        base: Option<u64>,
+        force: bool,
+        progress: Progress<'_>,
+    ) -> Result<Snapshot> {
+        let path = archive.to_path_buf();
+        let (len, sha256) =
+            blocking(move || Ok::<_, Error>((std::fs::metadata(&path).at(&path)?.len(), sha256_file(&path)?))).await??;
+        let up = Upload { id, archive, base, force, len, sha256 };
+        let mut failures = 0;
+        let mut restarted = false;
+        let mut have = None;
+        loop {
+            let e = match self.push_step(&up, &mut have, progress).await {
+                Ok(Some(snapshot)) => return Ok(snapshot),
+                Ok(None) => {
+                    failures = 0;
+                    continue;
+                }
+                Err(e) => e,
+            };
+            // The server may have saved it although the answer got lost.
+            if e.is_temporary() || failures > 0 {
+                if let Ok(Some(w)) = self.world(id).await {
+                    if w.sha256.as_ref() == Some(&up.sha256) {
+                        return Ok(Snapshot { version: w.version, sha256: w.sha256 });
+                    }
+                }
+            }
+            let again = match e {
+                Error::Incomplete => !std::mem::replace(&mut restarted, true),
+                _ => e.is_temporary() && failures < MAX_RETRIES,
+            };
+            if !again {
+                return Err(e);
+            }
+            tracing::warn!("upload of {id} was interrupted: {e}");
+            failures += 1;
+            have = None;
+            tokio::time::sleep(self.retry_delay * failures).await;
+        }
+    }
+
+    /// Send the next part, or finish the upload.
+    async fn push_step(&self, up: &Upload<'_>, have: &mut Option<u64>, progress: Progress<'_>) -> Result<Option<Snapshot>> {
+        #[derive(Deserialize)]
+        struct Received {
+            have: u64,
+        }
+        let in_parts = up.len > self.part_bytes;
+        if in_parts {
+            let mut url = self.world_url(up.id, "parts");
+            url.path_segments_mut().expect("base url").push(&up.sha256);
+            let at = match *have {
+                Some(n) => n,
+                None => {
+                    let resp = self.http.get(url.clone()).bearer_auth(&self.token).timeout(API_TIMEOUT).send().await?;
+                    read_json::<Received>(Self::check(resp).await?, MAX_API_RESPONSE).await?.have
+                }
+            };
+            progress(at.min(up.len), up.len);
+            if at < up.len {
+                let part = read_part(up.archive, at, self.part_bytes.min(up.len - at)).await?;
+                url.query_pairs_mut().append_pair("offset", &at.to_string());
+                let resp =
+                    self.http.put(url).bearer_auth(&self.token).timeout(TRANSFER_TIMEOUT).body(part).send().await?;
+                *have = Some(read_json::<Received>(Self::check(resp).await?, MAX_API_RESPONSE).await?.have);
+                return Ok(None);
             }
         }
+        let mut url = self.world_url(up.id, "snapshot");
+        {
+            let mut q = url.query_pairs_mut();
+            q.append_pair("base_version", &up.base.unwrap_or(0).to_string());
+            if up.force {
+                q.append_pair("force", "true");
+            }
+            if in_parts {
+                q.append_pair("sha256", &up.sha256);
+            }
+        }
+        let body = if in_parts { Vec::new() } else { read_part(up.archive, 0, up.len).await? };
         let resp = self
             .http
             .put(url)
             .bearer_auth(&self.token)
-            .header(reqwest::header::CONTENT_LENGTH, len)
             .header(reqwest::header::CONTENT_TYPE, "application/zstd")
-            .body(reqwest::Body::wrap_stream(stream))
+            .timeout(TRANSFER_TIMEOUT)
+            .body(body)
             .send()
             .await?;
-        read_json(Self::check(resp).await?, MAX_API_RESPONSE).await
+        read_json(Self::check(resp).await?, MAX_API_RESPONSE).await.map(Some)
     }
 
     /// Download a snapshot (latest if `version` is None) to `out`.
-    pub async fn pull(&self, id: &str, version: Option<u64>, out: &Path) -> Result<Snapshot> {
+    pub async fn pull(&self, id: &str, version: Option<u64>, out: &Path, progress: Progress<'_>) -> Result<Snapshot> {
         let mut url = self.world_url(id, "snapshot");
         if let Some(v) = version {
             url.query_pairs_mut().append_pair("version", &v.to_string());
@@ -355,6 +459,7 @@ impl SyncClient {
             }
             hasher.update(&chunk);
             f.write_all(&chunk).await.at(out)?;
+            progress(written, declared);
         }
         f.flush().await.at(out)?;
         if sha256.as_ref().is_some_and(|want| *want != hex::encode(hasher.finalize())) {
@@ -364,34 +469,20 @@ impl SyncClient {
     }
 }
 
-fn tokio_util_stream(
-    mut file: tokio::fs::File,
-) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
-    use tokio::io::AsyncReadExt;
-    async_stream_lite(move |tx| async move {
-        let mut buf = vec![0u8; 256 * 1024];
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            tx.send(Ok(buf[..n].to_vec())).await.ok();
-        }
-    })
+/// A world archive on its way to the server.
+struct Upload<'a> {
+    id: &'a str,
+    archive: &'a Path,
+    base: Option<u64>,
+    force: bool,
+    len: u64,
+    sha256: String,
 }
 
-/// Minimal channel-backed stream so we don't need tokio-util.
-fn async_stream_lite<F, Fut>(f: F) -> impl futures_util::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static
-where
-    F: FnOnce(tokio::sync::mpsc::Sender<std::io::Result<Vec<u8>>>) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = std::io::Result<()>> + Send + 'static,
-{
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let err_tx = tx.clone();
-    tokio::spawn(async move {
-        if let Err(e) = f(tx).await {
-            let _ = err_tx.send(Err(e)).await;
-        }
-    });
-    futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
+async fn read_part(path: &Path, offset: u64, len: u64) -> Result<Vec<u8>> {
+    let mut file = tokio::fs::File::open(path).await.at(path)?;
+    file.seek(std::io::SeekFrom::Start(offset)).await.at(path)?;
+    let mut data = vec![0; len as usize];
+    file.read_exact(&mut data).await.at(path)?;
+    Ok(data)
 }

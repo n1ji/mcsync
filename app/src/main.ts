@@ -146,6 +146,20 @@ function button(text: string, onClick: () => void, cls = "", small?: string): HT
 
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
+/** Error texts from the backend, as a sentence. */
+function sentence(text: unknown): string {
+  const t = String(text).trim().replace(/[.\s]+$/, "");
+  return t.charAt(0).toUpperCase() + t.slice(1) + ".";
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).host;
+  } catch {
+    return url;
+  }
+}
+
 function listed(items: string[]): string {
   return items.length < 2 ? items.join("") : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
@@ -180,7 +194,7 @@ async function act<T>(label: string, f: () => Promise<T>): Promise<T | undefined
   try {
     return await f();
   } catch (e) {
-    toast(String(e), "error");
+    toast(sentence(e), "error");
     return undefined;
   } finally {
     working--;
@@ -223,7 +237,7 @@ async function loadOverview() {
     return;
   }
   if (!instance(selected)) selected = sessions[0]?.key ?? overview.instances[0]?.key ?? null;
-  $("#server").textContent = new URL(overview.server).host;
+  $("#server").textContent = hostOf(overview.server);
   renderList();
   renderMain();
 }
@@ -241,20 +255,26 @@ async function loadDetail(key: string) {
   try {
     details.set(key, await invoke<Detail>("instance_detail", { key }));
   } catch (e) {
-    if (key === selected) toast(String(e), "error");
+    if (key === selected) toast(sentence(e), "error");
   }
   if (key === selected) renderMain();
 }
 
 let refreshing = false;
+let refreshAgain = false;
+/** Read everything again. Calls while one is running are done after it. */
 async function refresh() {
+  refreshAgain = true;
   if (refreshing) return;
   refreshing = true;
   try {
-    await loadOverview();
-    if (overview.server) await Promise.all([loadPacks(), selected ? loadDetail(selected) : null]);
+    while (refreshAgain) {
+      refreshAgain = false;
+      await loadOverview();
+      if (overview.server) await Promise.all([loadPacks(), selected ? loadDetail(selected) : null]);
+    }
   } catch (e) {
-    toast(String(e), "error");
+    toast(sentence(e), "error");
   } finally {
     refreshing = false;
   }
@@ -303,7 +323,7 @@ function renderList() {
     if (rows.length || l.error || !query) {
       groups.push(
         el("h2", { title: l.data_dir }, l.label),
-        l.error ? el("p", { class: "error-text" }, l.error) : null,
+        l.error ? el("p", { class: "error-text" }, sentence(l.error)) : null,
         ...rows,
         !rows.length && !l.error ? el("p", { class: "hint" }, "No instances yet.") : null,
       );
@@ -332,10 +352,11 @@ function renderList() {
 
 // ---------- one instance ----------
 
-function describe(s: Summary, launcher: string): string {
+function describe(s: Summary, launcher: string, failed: boolean): string {
   switch (s.type) {
     case "offline":
-      return `${s.error.replace(/\.$/, "")}. You can still start Minecraft in ${launcher}; press Play here next time to sync.`;
+      return (failed ? "" : `${sentence(s.error)} `) +
+        `You can still start Minecraft in ${launcher}. Press Play here next time, and mcsync catches up.`;
     case "running":
       return "Minecraft is running, so it is too late to download anything. mcsync can upload when you quit.";
     case "in_use":
@@ -404,7 +425,7 @@ function idlePanel(inst: Instance, detail: Detail | undefined, s: Session | unde
     s?.phase === "upload_failed" ? null : play,
     s?.phase === "upload_failed"
       ? null
-      : el("p", { class: `status ${detail?.summary.type ?? ""}` }, detail ? describe(detail.summary, inst.launcher) : "Asking your server…"),
+      : el("p", { class: `status ${detail?.summary.type ?? ""}` }, detail ? describe(detail.summary, inst.launcher, s?.phase === "failed") : "Asking your server…"),
     s?.phase === "done" && s.notes.length ? notes(s.notes, "Last sync") : null,
   );
 }
@@ -415,7 +436,7 @@ function failurePanel(s: Session): HTMLElement {
     "div",
     { class: "panel" },
     el("h2", {}, upload ? "Not everything reached your server" : "Stopped before the game"),
-    s.error ? el("p", { class: "error-text" }, s.error) : null,
+    s.error ? el("p", { class: "error-text" }, sentence(s.error)) : null,
     upload ? el("p", {}, "Your worlds are safe on this computer.") : null,
     notes(s.notes),
     el(
@@ -442,8 +463,11 @@ const HEADLINES: Partial<Record<Phase, string>> = {
 function sessionPanel(s: Session): HTMLElement {
   const cancel = button("Cancel", () => send("Stopping", "cancel", { key: s.key }));
   if (s.phase === "needs_answer") {
-    return el("section", { class: "panel" }, ...(s.question ? questionParts(s, s.question) : conflictParts(s)), notes(s.notes),
-      el("div", { class: "buttons" }, cancel));
+    const panel = el("section", { class: "panel" }, ...(s.question ? questionParts(s, s.question) : conflictParts(s)));
+    const row = panel.querySelector(".buttons") ?? panel.appendChild(el("div", { class: "buttons" }));
+    row.append(cancel);
+    row.before(notes(s.notes) ?? "");
+    return panel;
   }
   const waiting = s.phase === "waiting_for_game";
   const playing = s.phase === "playing";
@@ -491,20 +515,21 @@ function questionParts(s: Session, q: Question): Child[] {
     ];
   }
   if (q.type === "missing") {
+    const one = q.files.length === 1;
     return [
       el("h2", {}, `${plural(q.files.length, "mod")} can't be downloaded automatically`),
-      el("p", {}, "Download them in your browser and put them in the mods folder.",
-        overview.curseforge_key ? "" : " With a CurseForge key in Settings, mcsync may be able to get some of them itself."),
+      el("p", {}, `Download ${one ? "it" : "them"} in your browser and put ${one ? "it" : "them"} in the mods folder.`,
+        overview.curseforge_key ? "" : ` With a CurseForge key in Settings, mcsync may be able to get ${one ? "it" : "some of them"} itself.`),
       el("ul", { class: "files" }, ...q.files.map((f) => el("li", {}, f.replace(/^mods\//, "")))),
       el("div", { class: "buttons" },
         button("Open the mods folder", () => send("Opening", "open_mods", { key: s.key })),
         reply("Check again", "retry", undefined, "primary"),
-        reply("Go on without them", "without_missing")),
+        reply(`Go on without ${one ? "it" : "them"}`, "without_missing")),
     ];
   }
   return [
     el("h2", {}, "The mods couldn't be synced"),
-    el("p", { class: "error-text" }, q.error),
+    el("p", { class: "error-text" }, sentence(q.error)),
     el("div", { class: "buttons" },
       reply("Try again", "retry", undefined, "primary"),
       reply("Go on with the mods as they are", "skip_mods")),
@@ -576,7 +601,7 @@ function advanced(inst: Instance, d: Detail): HTMLElement {
     el("tr", {},
       el("td", {}, m.label),
       el("td", { class: `copy ${m.status}` }, COPY_TEXT[m.status]),
-      el("td", { class: "cell-buttons" }, free ? button("Merge", () => mergeMap(inst.key, m.name)) : null)));
+      el("td", { class: "cell-buttons" }, free && m.status !== "unknown" ? button("Merge", () => mergeMap(inst.key, m.name)) : null)));
   box.append(el("h3", {}, "Maps"),
     maps.length ? table(["Map", "Status", ""], maps) : el("p", { class: "hint" }, "No JourneyMap or Xaero's map found in this instance."));
   return box;
@@ -674,7 +699,7 @@ async function loadSessions() {
   try {
     showSessions(await invoke<Session[]>("get_sessions"));
   } catch (e) {
-    toast(String(e), "error");
+    toast(sentence(e), "error");
   }
 }
 
@@ -683,12 +708,12 @@ function showSessions(now: Session[]) {
   sessions = now;
   renderList();
   renderMain();
-  // Ask the server again when a session ends or has a question about a world.
   for (const s of now) {
-    if (before.get(s.key) !== s.phase && (isOver(s) || s.phase === "needs_answer")) {
-      void loadDetail(s.key);
-      if (isOver(s)) void loadPacks();
-    }
+    if (before.get(s.key) === s.phase) continue;
+    // A session can link the instance to another pack, or add a pack.
+    if (isOver(s)) void refresh();
+    // Who saved the other copy of the world?
+    if (isOver(s) || s.phase === "needs_answer") void loadDetail(s.key);
   }
 }
 
@@ -709,7 +734,7 @@ async function pairWith(code: string): Promise<string | null> {
   const paired = await invoke<{ server_url: string; device: string }>("pair", { code });
   details.clear();
   packs = [];
-  toast(`Connected to ${new URL(paired.server_url).host} as ${paired.device}.`);
+  toast(`Connected to ${hostOf(paired.server_url)} as ${paired.device}.`);
   return paired.server_url;
 }
 
@@ -731,7 +756,7 @@ async function submitPairing(ev: Event) {
     input.value = "";
     await refresh();
   } catch (e) {
-    error.textContent = String(e);
+    error.textContent = sentence(e);
   } finally {
     submit.disabled = false;
     submit.textContent = "Connect";
@@ -750,11 +775,11 @@ async function openSettings() {
 
   const where = $("#settings-server");
   const showServer = (text: string) => (where.textContent = text);
-  const host = new URL(overview.server ?? "http://localhost").host;
+  const host = hostOf(overview.server ?? "");
   showServer(`Connecting to ${host}…`);
   invoke<string>("test_connection").then(
     (device) => showServer(`Connected to ${host} as ${device}.`),
-    (e) => showServer(`${host}: ${e}`),
+    (e) => showServer(sentence(e)),
   );
 
   field("pair_code").value = "";
@@ -814,7 +839,7 @@ async function pairAgain() {
   const url = await act("Connecting", () => pairWith(input.value));
   if (!url) return;
   input.value = "";
-  $("#settings-server").textContent = `Connected to ${new URL(url).host}.`;
+  $("#settings-server").textContent = `Connected to ${hostOf(url)}.`;
   await refresh();
 }
 
