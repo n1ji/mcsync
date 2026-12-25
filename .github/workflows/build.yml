@@ -115,8 +115,8 @@ jobs:
       - name: The tag has to be the version of the app
         if: github.ref_type == 'tag'
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "mcsync-app").version')
-          test "$GITHUB_REF_NAME" = "v$version"
+          grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml ||
+            { echo "::error::$GITHUB_REF_NAME is not the version in Cargo.toml"; exit 1; }
       - name: Build the installer
         working-directory: app
         run: npm ci && npx tauri build ${{ matrix.args }}
