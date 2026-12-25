@@ -5,7 +5,7 @@ use mcsync_core::config::{data_dir, Secret, Settings};
 use mcsync_core::launcher::{self, Instance, Launcher, LauncherKind};
 use mcsync_core::manifest::{slugify, write_mrpack};
 use mcsync_core::maps;
-use mcsync_core::packsync::{Installed, PackSync};
+use mcsync_core::packsync::{mirror_dir, Installed, PackSync};
 use mcsync_core::pairing;
 use mcsync_core::play::{Answer, Host, Mode, Phase, Player, Question, SessionView};
 use mcsync_core::resolve::Resolver;
@@ -497,7 +497,7 @@ async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
         Cmd::Maps { inst } => {
             let instance = find_instance(&mut settings, &inst)?;
             let pack = SyncState::load(&SyncState::default_path())?.slug_for(&instance);
-            for item in maps::list_map_items(&instance.game_dir, &settings.maps) {
+            for item in maps::map_items(&instance.game_dir, &settings.maps, &mirror_dir(&data, &pack)) {
                 println!("{}\t{}\t{}", item.label(), item.id(&pack), item.dir.display());
             }
             if let Ok(client) = settings.connect() {

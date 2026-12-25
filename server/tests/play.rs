@@ -72,11 +72,12 @@ async fn one_button_moves_everything_to_the_other_computer() {
     let got = on_mac.install(slug, &mac.launcher, &|_| {}).await.unwrap();
     let mcsync_core::packsync::Installed::Instance { instance: b, .. } = got else { panic!("{got:?}") };
     assert_eq!(mods(&b), ["lithium-1.jar", "sodium-1.jar"], "including the mod added during the first session");
+    let d = on_mac.detail(&instance_key(&b)).await.unwrap();
+    assert_eq!((d.worlds[0].status, d.maps[0].status), (Copy::ServerOnly, Copy::ServerOnly));
     on_mac.start(&instance_key(&b), Mode::Play).unwrap();
     wait(&on_mac, &b, &[Phase::WaitingForGame]).await;
     assert_eq!(read(&b, LEVEL), "day 2");
-    // Its map folder only appears once JourneyMap has run here.
-    assert!(!b.game_dir.join(tile).exists());
+    assert_eq!(read(&b, tile), "explored on the pc", "although JourneyMap never made a folder here");
 
     // While the Mac plays, the PC can't start the same world.
     on_pc.start(&instance_key(&a), Mode::Play).unwrap();
@@ -90,7 +91,6 @@ async fn one_button_moves_everything_to_the_other_computer() {
         remove(&b, "mods/lithium-1.jar");
     })
     .await;
-    assert_eq!(read(&b, tile), "explored on the pc", "maps are merged after the game");
 
     let v = play(&pc, &on_pc, &a, || assert_eq!(read(&a, LEVEL), "day 3")).await;
     assert_eq!(mods(&a), ["sodium-1.jar"]);

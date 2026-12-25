@@ -21,7 +21,9 @@
 use crate::client::{FileEntry, Store, SyncClient, Tree};
 use crate::error::{Error, IoContext, Result};
 use crate::files::{batches, now_ms, read_blob_tar, sha256_hex, upload_new, valid_path, write_into, HashCache};
+use crate::launcher::is_safe_component;
 use crate::manifest::slugify;
+use crate::pack::pack_maps;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Digest as _;
@@ -55,6 +57,18 @@ impl Default for MapSettings {
     }
 }
 
+impl MapSettings {
+    /// Folders of a mod in the game dir, without unsafe ones.
+    fn roots(&self, kind: MapMod) -> Vec<&String> {
+        let all = match kind {
+            MapMod::JourneyMap => &self.journeymap_roots,
+            MapMod::XaeroMinimap => &self.xaero_minimap_roots,
+            MapMod::XaeroWorldMap => &self.xaero_worldmap_roots,
+        };
+        all.iter().filter(|r| safe_root(r)).collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MapMod {
@@ -64,6 +78,16 @@ pub enum MapMod {
 }
 
 impl MapMod {
+    const ALL: [MapMod; 3] = [MapMod::JourneyMap, MapMod::XaeroMinimap, MapMod::XaeroWorldMap];
+
+    /// Folders between the root and the worlds.
+    fn scopes(self) -> &'static [Option<&'static str>] {
+        match self {
+            MapMod::JourneyMap => &[Some("sp"), Some("mp")],
+            _ => &[None],
+        }
+    }
+
     fn tag(self) -> &'static str {
         match self {
             MapMod::JourneyMap => "jm",
@@ -81,14 +105,20 @@ impl MapMod {
     }
 }
 
-/// One syncable map: a mod's data folder for one world or server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One syncable map: a mod's data folder for one world or server. The pack
+/// lists them for the other computers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MapItem {
     pub kind: MapMod,
     /// JourneyMap only: `sp` (singleplayer) or `mp` (multiplayer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// The folder from the settings it is in.
+    pub root: String,
     /// World or server folder name as the mod wrote it.
     pub name: String,
+    /// Where it is on this computer.
+    #[serde(skip)]
     pub dir: PathBuf,
 }
 
@@ -114,6 +144,20 @@ impl MapItem {
             _ => format!("{} ({})", self.kind.label(), self.name),
         }
     }
+
+    /// The same map, whichever folder it is in.
+    pub(crate) fn same_map(&self, other: &MapItem) -> bool {
+        (self.kind, &self.scope, &self.name) == (other.kind, &other.scope, &other.name)
+    }
+
+    /// For entries that come from the server.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.kind.scopes().contains(&self.scope.as_deref()) && is_map_name(&self.name)
+    }
+}
+
+fn is_map_name(name: &str) -> bool {
+    !name.starts_with('.') && is_safe_component(name)
 }
 
 /// A root from settings: relative, no `..`, no drive prefix.
@@ -131,7 +175,7 @@ fn subdirs(dir: &Path) -> Vec<String> {
         // DirEntry::file_type does not follow symlinks.
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.') && crate::launcher::is_safe_component(n))
+        .filter(|n| is_map_name(n))
         .collect();
     out.sort();
     out
@@ -141,35 +185,43 @@ fn subdirs(dir: &Path) -> Vec<String> {
 /// same world name, the first root wins.
 pub fn list_map_items(game_dir: &Path, cfg: &MapSettings) -> Vec<MapItem> {
     let mut out: Vec<MapItem> = Vec::new();
-    if !cfg.enabled {
-        return out;
-    }
-    let mut seen = BTreeSet::new();
-    let mut push = |out: &mut Vec<MapItem>, item: MapItem| {
-        if seen.insert((item.kind, item.scope.clone(), item.name.clone())) {
-            out.push(item);
-        }
-    };
-    for root in cfg.journeymap_roots.iter().filter(|r| safe_root(r)) {
-        for scope in ["sp", "mp"] {
-            let base = game_dir.join(root).join(scope);
-            for name in subdirs(&base) {
-                let dir = base.join(&name);
-                push(&mut out, MapItem { kind: MapMod::JourneyMap, scope: Some(scope.into()), name, dir });
+    for kind in MapMod::ALL.into_iter().filter(|_| cfg.enabled) {
+        for root in cfg.roots(kind) {
+            for scope in kind.scopes() {
+                let mut base = game_dir.join(root);
+                base.extend(scope);
+                for name in subdirs(&base) {
+                    let dir = base.join(&name);
+                    let item = MapItem { kind, scope: scope.map(String::from), root: root.clone(), name, dir };
+                    if !out.iter().any(|o| o.same_map(&item)) {
+                        out.push(item);
+                    }
+                }
             }
         }
     }
-    for (kind, roots) in [
-        (MapMod::XaeroMinimap, &cfg.xaero_minimap_roots),
-        (MapMod::XaeroWorldMap, &cfg.xaero_worldmap_roots),
-    ] {
-        for root in roots.iter().filter(|r| safe_root(r)) {
-            let base = game_dir.join(root);
-            for name in subdirs(&base) {
-                let dir = base.join(&name);
-                push(&mut out, MapItem { kind, scope: None, name, dir });
-            }
+    out
+}
+
+/// Maps of an instance: the folders that exist here, and those that other
+/// computers added to the pack. A map mod only makes its folder when it runs,
+/// so on a new computer there are none of its own yet.
+pub fn map_items(game_dir: &Path, cfg: &MapSettings, pack_dir: &Path) -> Vec<MapItem> {
+    let mut out = list_map_items(game_dir, cfg);
+    for mut item in pack_maps(pack_dir).into_iter().filter(|_| cfg.enabled) {
+        // Only ever into a folder from this computer's settings.
+        let roots = cfg.roots(item.kind);
+        let Some(root) = roots.iter().find(|r| ***r == item.root).or(roots.first()) else { continue };
+        let mut dir = game_dir.join(root);
+        dir.extend(&item.scope);
+        dir.push(&item.name);
+        // A file or link with that name is not a map, and stays as it is.
+        if out.iter().any(|o| o.same_map(&item)) || dir.symlink_metadata().is_ok() {
+            continue;
         }
+        item.root = root.to_string();
+        item.dir = dir;
+        out.push(item);
     }
     out
 }
@@ -627,6 +679,41 @@ mod tests {
         assert!(list_map_items(g, &MapSettings { enabled: false, ..Default::default() }).is_empty());
         let evil = MapSettings { journeymap_roots: vec!["../x".into(), "C:/x".into()], ..Default::default() };
         assert!(list_map_items(g, &evil).iter().all(|i| i.kind != MapMod::JourneyMap));
+    }
+
+    #[test]
+    fn maps_from_the_pack_only_go_where_maps_belong() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, pack) = (tmp.path().join("game"), tmp.path().join("pack"));
+        std::fs::create_dir_all(game.join("journeymap/data/sp/Here")).unwrap();
+        std::fs::create_dir_all(game.join("journeymap/data/mp")).unwrap();
+        std::fs::write(game.join("journeymap/data/mp/A file"), "").unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        let list = serde_json::json!([
+            { "kind": "journey-map", "scope": "sp", "root": "journeymap/data", "name": "Here" },
+            { "kind": "journey-map", "scope": "sp", "root": "journeymap/data", "name": "New" },
+            { "kind": "journey-map", "scope": "mp", "root": "journeymap/data", "name": "A file" },
+            { "kind": "journey-map", "scope": "mp", "root": "../../elsewhere", "name": "Server" },
+            { "kind": "journey-map", "scope": "..", "root": "journeymap/data", "name": "Bad" },
+            { "kind": "journey-map", "root": "journeymap/data", "name": "Bad" },
+            { "kind": "xaero-minimap", "root": "XaeroWaypoints", "name": "New" },
+            { "kind": "xaero-minimap", "scope": "sp", "root": "XaeroWaypoints", "name": "Bad" },
+            { "kind": "xaero-world-map", "root": "xaero/world-map", "name": "../Bad" },
+            { "kind": "xaero-world-map", "root": "xaero/world-map", "name": ".Bad" },
+        ]);
+        std::fs::write(pack.join("maps.json"), list.to_string()).unwrap();
+        let found = |cfg: &MapSettings| -> Vec<String> {
+            let rel = |i: &MapItem| i.dir.strip_prefix(&game).unwrap().to_string_lossy().replace('\\', "/");
+            map_items(&game, cfg, &pack).iter().map(rel).collect()
+        };
+        assert_eq!(
+            found(&MapSettings::default()),
+            ["journeymap/data/sp/Here", "journeymap/data/sp/New", "journeymap/data/mp/Server", "XaeroWaypoints/New"]
+        );
+        // Other folders in the settings of this computer.
+        let own = MapSettings { journeymap_roots: vec!["jm".into()], xaero_minimap_roots: vec![], ..Default::default() };
+        assert_eq!(found(&own), ["jm/sp/Here", "jm/sp/New", "jm/mp/A file", "jm/mp/Server"]);
+        assert!(found(&MapSettings { enabled: false, ..Default::default() }).is_empty());
     }
 
     #[test]

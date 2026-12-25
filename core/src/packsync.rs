@@ -21,9 +21,10 @@ use crate::client::{FileEntry, SetInfo, Store, SyncClient, Tree};
 use crate::error::{Error, IoContext, Result};
 use crate::files::{self, mtime_ms, now_ms, sha256_file, sha256_hex, write_into, write_json, HashCache};
 use crate::hashing::{hash_file, sha1_file};
-use crate::launcher::{Instance, Launcher, LauncherKind, NewInstance, WriteOutcome};
+use crate::launcher::{is_safe_component, Instance, Launcher, LauncherKind, NewInstance, WriteOutcome};
 use crate::manifest::{loader_in, slugify, LoaderKind, Manifest, PackFile, INDEX_FILE, OVERRIDES_DIR};
-use crate::pack::{self, Backup, WORLDS_FILE};
+use crate::maps::MapItem;
+use crate::pack::{self, Backup, Lists, MAPS_FILE, WORLDS_FILE};
 use crate::resolve::{LocalFile, Resolver};
 use crate::scope::{self, HASHED_DIRS, MAX_OVERRIDE_FILE, OVERRIDE_ROOTS};
 use crate::state::instance_key;
@@ -282,9 +283,9 @@ impl PackSync<'_> {
     }
 
     /// Sync an instance with a pack, creating the pack if the server doesn't
-    /// have it. `worlds` are folder names to add to the pack's world list.
+    /// have it. `lists` are worlds and maps to add to the pack's own lists.
     /// The game must not be running.
-    pub async fn sync(&self, inst: &Instance, slug: &str, worlds: &[String], pick: Option<Pick>) -> Result<Outcome> {
+    pub async fn sync(&self, inst: &Instance, slug: &str, lists: &Lists, pick: Option<Pick>) -> Result<Outcome> {
         check_slug(slug)?;
         let _lock = self.lock().await?;
         let link_path = Link::path(self.data_dir, inst);
@@ -293,7 +294,7 @@ impl PackSync<'_> {
             link.reset(slug);
         }
         for _ in 0..MAX_ATTEMPTS {
-            let res = self.attempt(inst, slug, worlds, pick, &mut link).await;
+            let res = self.attempt(inst, slug, lists, pick, &mut link).await;
             write_json(&link_path, &link)?;
             if let Some(outcome) = res? {
                 return Ok(outcome);
@@ -307,7 +308,7 @@ impl PackSync<'_> {
         &self,
         inst: &Instance,
         slug: &str,
-        worlds: &[String],
+        lists: &Lists,
         pick: Option<Pick>,
         link: &mut Link,
     ) -> Result<Option<Outcome>> {
@@ -352,12 +353,12 @@ impl PackSync<'_> {
         // Bring the mirror to the merged state and publish it.
         let empty = Tree::new();
         let remote_tree = remote.as_ref().map(|r| &r.tree).unwrap_or(&empty);
-        let new_tree = write_mirror(inst, slug, &mirror, &local, &target, remote.as_ref(), worlds)?;
+        let new_tree = write_mirror(inst, slug, &mirror, &local, &target, remote.as_ref(), lists)?;
         let mut revision = remote.as_ref().map(|r| r.revision).unwrap_or(0);
-        let without_worlds = |t: &Tree| -> Tree {
-            t.iter().filter(|(p, _)| *p != WORLDS_FILE).map(|(p, f)| (p.clone(), f.clone())).collect()
+        let without_lists = |t: &Tree| -> Tree {
+            t.iter().filter(|(p, _)| *p != WORLDS_FILE && *p != MAPS_FILE).map(|(p, f)| (p.clone(), f.clone())).collect()
         };
-        let uploaded = !same_content(&without_worlds(&new_tree), &without_worlds(remote_tree));
+        let uploaded = !same_content(&without_lists(&new_tree), &without_lists(remote_tree));
         if !same_content(&new_tree, remote_tree) {
             (self.progress)("Uploading changes".into());
             if files::upload_new(self.client, Store::Packs, slug, &mirror, &new_tree, remote_tree).await?.is_none() {
@@ -668,7 +669,7 @@ impl PackSync<'_> {
         let WriteOutcome::Created(instance) = launcher.write_instance(&new)? else {
             return Err(Error::Invalid(format!("{} did not create an instance", launcher.label())));
         };
-        match self.sync(&instance, slug, &[], Some(Pick::Server)).await? {
+        match self.sync(&instance, slug, &Lists::default(), Some(Pick::Server)).await? {
             Outcome::Synced(report) => Ok(Installed::Instance { instance: Box::new(instance), report }),
             Outcome::NeedsChoice(_) => Err(Error::Invalid("the new instance does not match the pack".into())),
         }
@@ -1051,6 +1052,22 @@ fn pack_name(inst_name: &str, slug: &str) -> String {
     }
 }
 
+/// Add what is missing to a sorted list. False if there was nothing to add.
+fn add_new<'a, T: Clone + Ord + 'a>(
+    list: &mut Vec<T>,
+    new: impl Iterator<Item = &'a T>,
+    same: impl Fn(&T, &T) -> bool,
+) -> bool {
+    let known = list.len();
+    for n in new {
+        if !list.iter().any(|l| same(l, n)) {
+            list.push(n.clone());
+        }
+    }
+    list.sort();
+    list.len() > known
+}
+
 /// Write the merged pack into the mirror and return its file tree.
 fn write_mirror(
     inst: &Instance,
@@ -1059,7 +1076,7 @@ fn write_mirror(
     local: &Side,
     target: &Side,
     remote: Option<&Remote>,
-    worlds: &[String],
+    lists: &Lists,
 ) -> Result<Tree> {
     let overrides = mirror.join(OVERRIDES_DIR);
     if remote.is_none() && mirror.exists() {
@@ -1093,16 +1110,13 @@ fn write_mirror(
         }
         Ok(())
     };
-    let mut names: Vec<String> = if remote.is_some() { pack::pack_worlds(mirror) } else { Vec::new() };
-    let known = names.len();
-    for w in worlds {
-        if crate::launcher::is_safe_component(w) && !names.contains(w) {
-            names.push(w.clone());
-        }
+    let mut worlds = pack::pack_worlds(mirror);
+    if add_new(&mut worlds, lists.worlds.iter().filter(|w| is_safe_component(w)), |a, b| a == b) {
+        put(WORLDS_FILE, (serde_json::to_string_pretty(&worlds)? + "\n").into_bytes())?;
     }
-    if names.len() > known {
-        names.sort();
-        put(WORLDS_FILE, (serde_json::to_string_pretty(&names)? + "\n").into_bytes())?;
+    let mut maps = pack::pack_maps(mirror);
+    if add_new(&mut maps, lists.maps.iter().filter(|m| m.is_valid()), MapItem::same_map) {
+        put(MAPS_FILE, (serde_json::to_string_pretty(&maps)? + "\n").into_bytes())?;
     }
 
     let mut files: Vec<PackFile> = target.files.values().cloned().collect();

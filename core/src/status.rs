@@ -4,7 +4,7 @@ use crate::client::{Store, SyncClient, WorldInfo};
 use crate::error::Result;
 use crate::launcher::{self, Instance};
 use crate::maps::{self, MapItem};
-use crate::packsync::local_pack;
+use crate::packsync::{local_pack, mirror_dir};
 use crate::play::{Host, Player};
 use crate::state::{map_key, world_key, SyncState};
 use crate::{blocking, world};
@@ -136,12 +136,15 @@ fn world_view(state: &SyncState, inst: &Instance, slug: &str, name: String, serv
     }
 }
 
-fn map_view(state: &SyncState, inst: &Instance, slug: &str, item: MapItem, server: Option<&Server>) -> MapView {
+/// None for a map that is only listed in the pack, but not on the server.
+fn map_view(state: &SyncState, inst: &Instance, slug: &str, item: MapItem, server: Option<&Server>) -> Option<MapView> {
     let id = item.id(slug);
     let known = state.map_items.get(&map_key(&inst.game_dir, &id));
     let there = server.and_then(|s| s.maps.get(&id));
-    let status = match (server.is_some(), there, known) {
-        (false, ..) => Copy::Unknown,
+    let status = match (item.dir.is_dir(), there, known) {
+        _ if server.is_none() => Copy::Unknown,
+        (false, None, _) => return None,
+        (false, ..) => Copy::ServerOnly,
         (_, None, _) => Copy::LocalOnly,
         (_, Some(rev), Some(k)) if *rev == k.revision => {
             let changed = world::fingerprint(&item.dir).ok().as_ref() != Some(&k.fingerprint);
@@ -149,7 +152,7 @@ fn map_view(state: &SyncState, inst: &Instance, slug: &str, item: MapItem, serve
         }
         _ => Copy::Behind,
     };
-    MapView { label: item.label(), name: item.name, status }
+    Some(MapView { label: item.label(), name: item.name, status })
 }
 
 impl<H: Host> Player<H> {
@@ -170,9 +173,9 @@ impl<H: Host> Player<H> {
             let server = asked.as_ref().ok();
             let worlds: Vec<WorldView> =
                 names.into_iter().map(|n| world_view(&state, &inst, &slug, n, server)).collect();
-            let maps: Vec<MapView> = maps::list_map_items(&inst.game_dir, &settings.maps)
+            let maps: Vec<MapView> = maps::map_items(&inst.game_dir, &settings.maps, &mirror_dir(&data_dir, &slug))
                 .into_iter()
-                .map(|m| map_view(&state, &inst, &slug, m, server))
+                .filter_map(|m| map_view(&state, &inst, &slug, m, server))
                 .collect();
             let pack = local_pack(&data_dir, &inst, &slug)?;
             let on_server = server.and_then(|s| s.pack);

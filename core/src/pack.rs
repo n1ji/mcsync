@@ -1,5 +1,6 @@
 //! Pack folders on disk: walking them, turning one into an import file for
-//! a launcher, the synced-worlds list, and backups of replaced files.
+//! a launcher, the lists of synced worlds and maps, and backups of replaced
+//! files.
 //!
 //! Files in launcher instance folders are never deleted: anything a sync
 //! removes or overwrites is moved to `<game_dir>/.mcsync-backup/<time>/`.
@@ -7,6 +8,7 @@
 use crate::error::{Error, IoContext, Result};
 use crate::launcher::{Launcher, LauncherKind, NewInstance, WriteOutcome};
 use crate::manifest::{Manifest, OVERRIDES_DIR};
+use crate::maps::MapItem;
 use crate::resolve::Resolver;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
@@ -140,15 +142,30 @@ pub async fn write_import_file(
 /// `worlds.json` in a pack lists the world folders that are synced through
 /// the server, so a fresh device knows what to pull.
 pub const WORLDS_FILE: &str = "worlds.json";
+/// `maps.json` does the same for maps.
+pub const MAPS_FILE: &str = "maps.json";
+
+/// What an instance has on the server besides its pack.
+#[derive(Debug, Clone, Default)]
+pub struct Lists {
+    pub worlds: Vec<String>,
+    pub maps: Vec<MapItem>,
+}
+
+fn read_list<T: serde::de::DeserializeOwned>(pack_dir: &Path, file: &str) -> Vec<T> {
+    std::fs::read_to_string(pack_dir.join(file)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
 
 pub fn pack_worlds(pack_dir: &Path) -> Vec<String> {
-    std::fs::read_to_string(pack_dir.join(WORLDS_FILE))
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| crate::launcher::is_safe_component(n))
-        .collect()
+    let mut names: Vec<String> = read_list(pack_dir, WORLDS_FILE);
+    names.retain(|n| crate::launcher::is_safe_component(n));
+    names
+}
+
+pub fn pack_maps(pack_dir: &Path) -> Vec<MapItem> {
+    let mut items: Vec<MapItem> = read_list(pack_dir, MAPS_FILE);
+    items.retain(MapItem::is_valid);
+    items
 }
 
 #[cfg(test)]

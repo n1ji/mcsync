@@ -8,8 +8,8 @@ use crate::client::SyncClient;
 use crate::config::{data_dir, Secret, Settings};
 use crate::error::{Error, Result};
 use crate::launcher::{self, Instance, Launcher};
-use crate::maps::{self, MapReport};
-use crate::pack;
+use crate::maps::{self, MapItem, MapReport};
+use crate::pack::{self, Lists};
 use crate::packsync::{self, mirror_dir, Choice, Installed, PackSync, Pick};
 use crate::resolve::Resolver;
 use crate::state::{instance_key, map_key, world_key, MapState, SyncState};
@@ -270,6 +270,18 @@ impl<H: Host> Player<H> {
         names
     }
 
+    fn map_items(&self, ctx: &Ctx, slug: &str) -> Vec<MapItem> {
+        maps::map_items(&ctx.inst.game_dir, &ctx.settings.maps, &mirror_dir(&self.host.data_dir(), slug))
+    }
+
+    /// Worlds and maps from here that are on the server, for the pack.
+    fn lists(&self, ctx: &Ctx, slug: &str) -> Result<Lists> {
+        let (state, dir) = (self.state()?, &ctx.inst.game_dir);
+        let mut maps = maps::list_map_items(dir, &ctx.settings.maps);
+        maps.retain(|m| state.map_items.get(&map_key(dir, &m.id(slug))).is_some_and(|s| s.revision > 0));
+        Ok(Lists { worlds: state.synced_worlds(dir), maps })
+    }
+
     async fn sync_world(
         &self,
         ctx: &Ctx,
@@ -304,8 +316,7 @@ impl<H: Host> Player<H> {
     /// Merge the map data of an instance, or of one world or server.
     async fn merge_maps(&self, ctx: &Ctx, slug: &str, only: Option<&str>) -> (Vec<MapReport>, Vec<String>) {
         let (mut reports, mut errors) = (Vec::new(), Vec::new());
-        let items = maps::list_map_items(&ctx.inst.game_dir, &ctx.settings.maps);
-        for item in items.into_iter().filter(|i| only.is_none_or(|n| i.name == n)) {
+        for item in self.map_items(ctx, slug).into_iter().filter(|i| only.is_none_or(|n| i.name == n)) {
             let id = item.id(slug);
             let paths = maps::MapPaths::under(&self.host.data_dir(), &id);
             let res = maps::sync_map(&ctx.client, &item, &id, &paths).await.and_then(|r| {
@@ -442,8 +453,7 @@ impl<H: Host> Player<H> {
             Some(Answer::Local) => Some(Pick::Local),
             _ => None,
         };
-        let worlds = state.synced_worlds(&ctx.inst.game_dir);
-        match packs.sync(&ctx.inst, &slug, &worlds, pick).await {
+        match packs.sync(&ctx.inst, &slug, &self.lists(ctx, &slug)?, pick).await {
             Ok(packsync::Outcome::Synced(r)) => {
                 self.link(&ctx.inst, &slug)?;
                 self.update(key, |s| s.view.notes.extend(r.notes()));
@@ -593,14 +603,13 @@ impl<H: Host> Player<H> {
     }
 
     /// Upload mods and settings that changed while playing, and tell other
-    /// computers about new worlds.
+    /// computers about new worlds and maps.
     async fn mods_after(&self, key: &str, ctx: &Ctx, slug: &str) -> Result<()> {
         let data_dir = self.host.data_dir();
         let resolver = self.host.resolver()?;
         let progress = |text: String| self.progress(key, text);
         let packs = PackSync { client: &ctx.client, resolver: &resolver, data_dir: &data_dir, progress: &progress };
-        let worlds = self.state()?.synced_worlds(&ctx.inst.game_dir);
-        match packs.sync(&ctx.inst, slug, &worlds, None).await? {
+        match packs.sync(&ctx.inst, slug, &self.lists(ctx, slug)?, None).await? {
             packsync::Outcome::Synced(r) => {
                 self.link(&ctx.inst, slug)?;
                 self.update(key, |s| s.view.notes.extend(r.notes()));

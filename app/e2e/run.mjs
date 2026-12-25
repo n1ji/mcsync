@@ -151,12 +151,13 @@ try {
   await ui.shows("Uploaded Base.");
   await ui.shows("Everything is up to date.");
 
-  step("the other computer gets mods, settings and the world");
+  step("the other computer gets mods, settings, the world and its map");
   mcsync("mac", "get", "--pack", "Valhelsia 6", "--launcher", "prism");
   syncMac("Valhelsia 6");
   check("world on the mac", read("mac", "Valhelsia 6", "saves", "Base", "level.dat"), "day 2");
   check("mods on the mac", mods("mac", "Valhelsia 6"), mod.filename);
   check("settings on the mac", read("mac", "Valhelsia 6", "options.txt"), "fov:1");
+  check("map on the mac", read("mac", "Valhelsia 6", "journeymap", "data", "sp", "Base", "overworld", "day", "0,0.png"), "tile");
 
   step("a world that changed twice");
   write("played on the mac", "mac", "Valhelsia 6", "saves", "Base", "level.dat");

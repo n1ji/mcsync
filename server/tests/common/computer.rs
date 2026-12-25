@@ -6,6 +6,7 @@ use mcsync_core::client::SyncClient;
 use mcsync_core::config::Settings;
 use mcsync_core::launcher::prism::PrismLauncher;
 use mcsync_core::launcher::{Instance, Launcher};
+use mcsync_core::pack::Lists;
 use mcsync_core::packsync::{Choice, Installed, Outcome, PackSync, Pick, Report};
 use mcsync_core::play::{Host, Player, SessionView};
 use mcsync_core::resolve::Resolver;
@@ -61,7 +62,7 @@ impl Computer {
     pub async fn try_sync(&self, inst: &Instance, pick: Option<Pick>) -> Result<Outcome> {
         // Read again, as the app does: versions may have changed.
         let inst = self.launcher.read_instance(&inst.id).unwrap();
-        self.sync_engine().sync(&inst, &self.slug, &[], pick).await
+        self.sync_engine().sync(&inst, &self.slug, &Lists::default(), pick).await
     }
 
     pub async fn sync(&self, inst: &Instance) -> Report {

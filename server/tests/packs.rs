@@ -9,7 +9,7 @@ use mcsync_core::files::{blob_tar, sha256_hex};
 use mcsync_core::launcher::curseforge::CurseForge;
 use mcsync_core::launcher::modrinth::ModrinthApp;
 use mcsync_core::launcher::{Instance, Launcher};
-use mcsync_core::pack::pack_worlds;
+use mcsync_core::pack::{pack_worlds, Lists};
 use mcsync_core::packsync::{accept_missing, mirror_dir, Installed, Outcome, Pick};
 use std::io::Read;
 use std::path::Path;
@@ -192,7 +192,7 @@ async fn other_mods_under_the_same_name_ask_first() {
     let own = mac.sync_engine().separate_slug("My Pack").await.unwrap();
     assert_eq!(own, "my-pack-2");
     let inst = mac.launcher.read_instance(&b.id).unwrap();
-    assert!(matches!(mac.sync_engine().sync(&inst, &own, &[], None).await.unwrap(), Outcome::Synced(_)));
+    assert!(matches!(mac.sync_engine().sync(&inst, &own, &Lists::default(), None).await.unwrap(), Outcome::Synced(_)));
     let names: Vec<String> = mac.sync_engine().list().await.unwrap().into_iter().map(|p| p.name).collect();
     assert_eq!(names.len(), 2);
     assert!(names.contains(&"My Pack (2)".to_string()));
@@ -324,10 +324,11 @@ async fn world_names_travel_with_the_pack() {
     let (srv, host, tmp) = setup().await;
     let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
     let a = pc.make_instance(&["sodium-1.jar"]);
-    pc.sync_engine().sync(&a, "my-pack", &["World".into(), "../evil".into()], None).await.unwrap();
+    let worlds = |names: &[&str]| Lists { worlds: names.iter().map(|n| n.to_string()).collect(), ..Lists::default() };
+    pc.sync_engine().sync(&a, "my-pack", &worlds(&["World", "../evil"]), None).await.unwrap();
     let (b, _) = mac.get().await;
     assert_eq!(pack_worlds(&mirror_dir(&mac.data, "my-pack")), ["World"]);
-    mac.sync_engine().sync(&b, "my-pack", &["Creative".into()], None).await.unwrap();
+    mac.sync_engine().sync(&b, "my-pack", &worlds(&["Creative"]), None).await.unwrap();
     pc.sync(&a).await;
     assert_eq!(pack_worlds(&mirror_dir(&pc.data, "my-pack")), ["Creative", "World"]);
 }

@@ -9,7 +9,7 @@
 //! optional git backup:
 //! ```text
 //! <slug>/modrinth.index.json
-//! <slug>/worlds.json
+//! <slug>/worlds.json, <slug>/maps.json
 //! <slug>/overrides/config/...
 //! <slug>/overrides/options.txt
 //! ```
