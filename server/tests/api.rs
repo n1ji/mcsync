@@ -152,7 +152,8 @@ async fn keeps_only_last_n_snapshots() {
 
 #[tokio::test]
 async fn locks_expire_without_heartbeat() {
-    let srv = common::start(|c| c.lock_ttl_secs = 1).await;
+    // The server counts whole seconds, so this lasts between 1 and 2 of them.
+    let srv = common::start(|c| c.lock_ttl_secs = 2).await;
     let api = Api::new(&srv.url);
     api.lock(&srv.tokens[0], W).await;
     assert_eq!(api.lock(&srv.tokens[1], W).await.status(), StatusCode::CONFLICT);
