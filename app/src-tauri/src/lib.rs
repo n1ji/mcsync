@@ -21,7 +21,8 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::menu::{Menu, MenuItem, MenuItemKind};
+use tauri::{AppHandle, Emitter, Manager, State, WindowEvent, Wry};
 use tauri_plugin_opener::OpenerExt;
 
 type CmdResult<T> = Result<T, String>;
@@ -203,6 +204,39 @@ fn dismiss(app: App<'_>, key: String) {
     app.dismiss(&key);
 }
 
+fn show_window(handle: &AppHandle) {
+    if let Some(w) = handle.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// While a session is running, the window asks before the app closes. True
+/// if it does.
+fn asks_before_closing(handle: &AppHandle) -> bool {
+    let busy = handle.state::<Arc<Player<Desktop>>>().any_busy();
+    if busy {
+        show_window(handle);
+        let _ = handle.emit("close-requested", ());
+    }
+    busy
+}
+
+const MAC_QUIT: &str = "quit";
+
+/// The usual menu of a Mac app, but with a Quit item (Cmd+Q) of our own: the
+/// normal one ends the app at once, even in the middle of an upload.
+fn mac_menu(handle: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let menu = Menu::default(handle)?;
+    if let Some(MenuItemKind::Submenu(app)) = menu.items()?.first() {
+        if let Some(quit) = app.items()?.last() {
+            app.remove(quit)?;
+        }
+        app.append(&MenuItem::with_id(handle, MAC_QUIT, "Quit mcsync", true, Some("Cmd+Q"))?)?;
+    }
+    Ok(menu)
+}
+
 /// Close the app although a session is running.
 #[tauri::command]
 async fn quit(handle: AppHandle, app: App<'_>) -> CmdResult<()> {
@@ -301,14 +335,17 @@ pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
-    tauri::Builder::default()
-        // Two copies would both sync when the game closes.
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.set_focus();
+    let mut builder = tauri::Builder::default();
+    if cfg!(target_os = "macos") {
+        builder = builder.menu(mac_menu).on_menu_event(|app, event| {
+            if event.id() == MAC_QUIT && !asks_before_closing(app) {
+                app.exit(0);
             }
-        }))
+        });
+    }
+    builder
+        // Two copies would both sync when the game closes.
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)))
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let player = Player::new(Desktop(app.handle().clone()));
@@ -318,9 +355,8 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.state::<Arc<Player<Desktop>>>().any_busy() {
+                if asks_before_closing(window.app_handle()) {
                     api.prevent_close();
-                    let _ = window.emit("close-requested", ());
                 }
             }
         })
