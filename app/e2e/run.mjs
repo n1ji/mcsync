@@ -20,7 +20,6 @@ rmSync(shots, { recursive: true, force: true });
 mkdirSync(shots);
 
 const SERVER = "127.0.0.1:18080";
-const DEBUG_PORT = 19222;
 const LAUNCHER = "PrismLauncher";
 const started = [];
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -113,9 +112,9 @@ try {
 
   // Programs that run as administrator ignore this variable, like on GitHub.
   // There, the workflow puts the same into the registry of the machine.
-  const debugging = process.env.CI ? {} : { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}` };
+  const debugging = process.env.CI ? {} : { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: "--remote-debugging-port=0" };
   app = start(appExe, [], { env: { ...env("pc"), ...debugging } });
-  ui = await openWindow(DEBUG_PORT);
+  ui = await openWindow(app, [env("pc").WEBVIEW2_USER_DATA_FOLDER, join(process.env.LOCALAPPDATA, "dev.n1ji.mcsync")]);
   await ui.theme("light");
   const shot = (name) => ui.screenshot(join(shots, `${name}.png`));
 

@@ -1,20 +1,52 @@
 // Drives the app window through the debugging port of WebView2 (Windows).
-import { writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 
-export async function openWindow(port) {
+/** What is going on when the window can't be reached. */
+function whyNot(app, folders, since) {
+  const running = spawnSync("powershell", ["-NoProfile", "-Command",
+    "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'mcsync' -and $_.CommandLine -notmatch '--type='" +
+    " -and $_.Name -match 'webview|mcsync-app' }" +
+    " | ForEach-Object { $_.Name + ': ' + $_.CommandLine }"], { encoding: "utf8" });
+  return [
+    app.exitCode === null ? "The app is running." : `The app has ended with code ${app.exitCode}.`,
+    ...folders.map((f) => `${f}: ${portIn(f, since) ? "has a port" : "no port"}`),
+    running.stdout.trim(),
+  ].join("\n");
+}
+
+/** The browser writes the port it picked into its data folder. */
+function portIn(folder, since) {
+  const file = join(folder, "EBWebView", "DevToolsActivePort");
+  try {
+    return statSync(file).mtimeMs >= since ? readFileSync(file, "utf8").split("\n")[0].trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Connect to the window of an app that was started with
+ * --remote-debugging-port=0. `folders` are where its browser data can be.
+ */
+export async function openWindow(app, folders) {
+  const since = Date.now() - 1000;
   let page;
   for (let i = 0; i < 300 && !page; i++) {
-    try {
-      const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-      page = pages.find((p) => p.type === "page" && !p.url.startsWith("about:"));
-    } catch {
-      // not up yet
+    for (const port of folders.map((f) => portIn(f, since)).filter(Boolean)) {
+      try {
+        const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
+        page ??= pages.find((p) => p.type === "page" && !p.url.startsWith("about:"));
+      } catch {
+        // not up yet
+      }
     }
     if (!page) await sleep(200);
   }
-  if (!page) throw new Error("the app did not open a window");
+  if (!page) throw new Error(`can't reach the window of the app.\n${whyNot(app, folders, since)}`);
 
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((done, fail) => ((socket.onopen = done), (socket.onerror = fail)));
