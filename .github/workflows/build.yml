@@ -128,7 +128,11 @@ jobs:
         run: |
           mkdir installers
           cp target/release/bundle/nsis/*-setup.exe installers/mcsync-windows-setup.exe
-          MSYS_NO_PATHCONV=1 installers/mcsync-windows-setup.exe /S
+          export MSYS_NO_PATHCONV=1
+          installers/mcsync-windows-setup.exe /S
+          # Lets the walkthrough see the window (see app/e2e/run.mjs).
+          reg add 'HKLM\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments' \
+            /v mcsync-app.exe /t REG_SZ /d '--remote-debugging-port=19222' /f
           node app/e2e/run.mjs target/release "$LOCALAPPDATA/mcsync/mcsync-app.exe"
 
       - name: Install it and start it (Mac)

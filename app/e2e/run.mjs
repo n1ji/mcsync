@@ -111,8 +111,10 @@ try {
   makeInstance("pc", "Versions", [], "1.20.1");
   for (const name of ["Mac Only", "Skyblock", "Versions"]) syncMac(name);
 
-  const options = `--remote-debugging-port=${DEBUG_PORT}`;
-  app = start(appExe, [], { env: { ...env("pc"), WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: options } });
+  // Programs that run as administrator ignore this variable, like on GitHub.
+  // There, the workflow puts the same into the registry of the machine.
+  const debugging = process.env.CI ? {} : { WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${DEBUG_PORT}` };
+  app = start(appExe, [], { env: { ...env("pc"), ...debugging } });
   ui = await openWindow(DEBUG_PORT);
   await ui.theme("light");
   const shot = (name) => ui.screenshot(join(shots, `${name}.png`));
