@@ -1,10 +1,11 @@
-# mcsync world server.
+# mcsync server. ./setup.sh starts it and prints a pairing code; by hand:
 #
 #   docker compose up -d --build
-#   docker compose exec mcsync mcsync-server issue-token --device laptop
+#   docker compose exec mcsync /usr/local/bin/mcsync-server pair
 #
-# Exposure: the port is bound to localhost only. Reach it from outside through
-# a Cloudflare Tunnel (the `tunnel` profile below, or cloudflared on the host).
+# The port is only open on this machine. Other computers reach the server
+# through a Cloudflare Tunnel (the `tunnel` profile below) or another reverse
+# proxy with https.
 services:
   mcsync:
     build:
@@ -13,11 +14,14 @@ services:
     image: mcsync-server:latest
     restart: unless-stopped
     environment:
+      # Address in the pairing codes.
+      MCSYNC_PUBLIC_URL: ${MCSYNC_PUBLIC_URL:-http://localhost:8080}
+      # "true" only if the server is reachable through Cloudflare and nothing
+      # else.
+      MCSYNC_TRUST_CF_HEADER: ${MCSYNC_TRUST_CF_HEADER:-false}
       MCSYNC_KEEP_SNAPSHOTS: "10"
       MCSYNC_LOCK_TTL: "90"
       MCSYNC_MAX_UPLOAD_MB: "4096"
-      # Set to "true" only when the server is reachable solely via Cloudflare.
-      MCSYNC_TRUST_CF_HEADER: "false"
     volumes:
       - mcsync-data:/data
     ports:
@@ -29,21 +33,21 @@ services:
       - ALL
     healthcheck:
       test: ["CMD", "/usr/local/bin/mcsync-server", "healthcheck"]
-      interval: 30s
+      interval: 10s
       timeout: 5s
-      retries: 3
+      retries: 6
 
-  # Optional: run the tunnel in compose. Create a tunnel in the Cloudflare
-  # dashboard, point its public hostname at http://mcsync:8080, and put the
-  # token in a .env file next to this one (CF_TUNNEL_TOKEN=...).
-  # Start with: docker compose --profile tunnel up -d
+  # Started by setup.sh if .env has a CF_TUNNEL_TOKEN. By hand:
+  #   docker compose --profile tunnel up -d --build
+  # In the Cloudflare dashboard, the tunnel needs a route of the type
+  # "Published application" with the service URL http://mcsync:8080.
   cloudflared:
     profiles: ["tunnel"]
     image: cloudflare/cloudflared:2026.10.6
     restart: unless-stopped
     command: tunnel --no-autoupdate run
     environment:
-      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:?set CF_TUNNEL_TOKEN in .env}
+      TUNNEL_TOKEN: ${CF_TUNNEL_TOKEN:-}
     depends_on:
       - mcsync
 

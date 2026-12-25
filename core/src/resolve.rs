@@ -6,13 +6,15 @@
 //! 3. Files with no usable download (CurseForge authors can block
 //!    third-party downloads) are marked `manual`.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, IoContext, Result};
 use crate::hashing::FileHashes;
 use crate::launcher::FileHint;
 use crate::manifest::{CurseForgeRef, Env, EnvSupport, Hashes, ModrinthRef, PackFile, Side};
 use serde::Deserialize;
 use serde_json::json;
+use sha2::Digest as _;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 pub const USER_AGENT: &str = concat!("n1ji/mcsync/", env!("CARGO_PKG_VERSION"), " (github.com/n1ji/mcsync)");
 pub const MODRINTH_API: &str = "https://api.modrinth.com";
@@ -44,11 +46,16 @@ pub struct LocalFile {
     pub hashes: FileHashes,
 }
 
+/// Download cap when a manifest entry has no size.
+const MAX_UNSIZED_DOWNLOAD: u64 = 512 * 1024 * 1024;
+
+#[derive(Clone)]
 pub struct Resolver {
     http: reqwest::Client,
     modrinth_api: String,
     curseforge_api: String,
     curseforge_key: Option<String>,
+    download_mirror: Option<String>,
 }
 
 impl Resolver {
@@ -62,7 +69,58 @@ impl Resolver {
             modrinth_api: modrinth.trim_end_matches('/').into(),
             curseforge_api: curseforge.trim_end_matches('/').into(),
             curseforge_key: curseforge_key.filter(|k| !k.trim().is_empty()),
+            download_mirror: None,
         }
+    }
+
+    /// Fetch downloads as `<base>/<path>` instead of from their own host.
+    /// The allow-list still applies to the original URL. Used by tests.
+    pub fn with_download_mirror(mut self, base: &str) -> Self {
+        self.download_mirror = Some(base.trim_end_matches('/').into());
+        self
+    }
+
+    pub fn has_curseforge_key(&self) -> bool {
+        self.curseforge_key.is_some()
+    }
+
+    /// Download one manifest file to `dest`, checking size and hashes.
+    pub async fn download(&self, file: &PackFile, dest: &Path) -> Result<()> {
+        let mut last_err = None;
+        for url in file.downloads.iter().filter(|u| is_allowed_download(u)) {
+            match self.fetch(url, file).await {
+                Ok(bytes) => {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent).at(parent)?;
+                    }
+                    return std::fs::write(dest, &bytes).at(dest);
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| Error::Invalid(format!("no allowed download for {}", file.path))))
+    }
+
+    async fn fetch(&self, url: &str, file: &PackFile) -> Result<Vec<u8>> {
+        let from = match (&self.download_mirror, url::Url::parse(url)) {
+            (Some(base), Ok(u)) => format!("{base}{}", u.path()),
+            _ => url.to_string(),
+        };
+        let resp = self.http.get(from).timeout(DOWNLOAD_TIMEOUT).send().await?.error_for_status()?;
+        // Never buffer more than the manifest says the file is.
+        let cap = if file.file_size == 0 { MAX_UNSIZED_DOWNLOAD } else { file.file_size };
+        let bytes = read_limited(resp, cap).await?;
+        if file.file_size != 0 && bytes.len() as u64 != file.file_size {
+            return Err(Error::Invalid(format!("{}: size mismatch from {url}", file.path)));
+        }
+        let sha1 = hex::encode(sha1::Sha1::digest(&bytes));
+        let sha512 = hex::encode(sha2::Sha512::digest(&bytes));
+        if (!file.hashes.sha1.is_empty() && sha1 != file.hashes.sha1)
+            || (!file.hashes.sha512.is_empty() && sha512 != file.hashes.sha512)
+        {
+            return Err(Error::Invalid(format!("{}: hash mismatch from {url}", file.path)));
+        }
+        Ok(bytes)
     }
 
     /// Resolve every file. Unresolvable files come back with `manual = true`.
@@ -180,6 +238,7 @@ impl Resolver {
 pub const MAX_API_RESPONSE: u64 = 32 * 1024 * 1024;
 const MAX_ERROR_BODY: u64 = 64 * 1024;
 pub const API_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const DOWNLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const MAX_REDIRECTS: usize = 5;
 
 /// Shared client. Redirects are followed only over https, and only to the

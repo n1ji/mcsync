@@ -16,10 +16,17 @@ pub enum Error {
     AlreadyExists(PathBuf),
     #[error("world conflict: server is at version {server}, local copy was based on {base:?}")]
     Conflict { server: u64, base: Option<u64> },
-    #[error("world is locked by device '{holder}'")]
+    #[error("in use on {holder}. Quit Minecraft there first; if that computer is off, try again in 2 minutes")]
     Locked { holder: String },
-    #[error("http error: {0}")]
+    #[error("{}", http_message(.0))]
     Http(#[from] reqwest::Error),
+    #[error("The server doesn't know this computer. Paste a new pairing code in Settings.")]
+    Unauthorized,
+    /// A proxy (Cloudflare) answered because the server itself did not.
+    #[error("Your server can't be reached right now (error {0}). Check that it is running.")]
+    Unavailable(u16),
+    #[error("the upload did not arrive in one piece; try again")]
+    Incomplete,
     #[error("server returned {status}: {body}")]
     Server { status: u16, body: String },
     #[error("json error: {0}")]
@@ -32,6 +39,19 @@ pub enum Error {
     Zip(#[from] zip::result::ZipError),
     #[error("keychain error: {0}")]
     Keyring(#[from] keyring::Error),
+}
+
+impl Error {
+    /// Worth another try in a moment.
+    pub fn is_temporary(&self) -> bool {
+        matches!(self, Error::Http(_) | Error::Unavailable(_))
+    }
+
+    /// The server can't be talked to at all; trying the next step is
+    /// pointless.
+    pub fn is_offline(&self) -> bool {
+        matches!(self, Error::Http(_) | Error::Unauthorized | Error::Unavailable(_))
+    }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -47,5 +67,18 @@ impl<T> IoContext<T> for std::io::Result<T> {
             path: path.into(),
             source,
         })
+    }
+}
+
+fn http_message(e: &reqwest::Error) -> String {
+    let host = e.url().and_then(|u| u.host_str()).unwrap_or("the server").to_string();
+    if e.is_timeout() {
+        format!("{host} took too long to answer")
+    } else if e.is_connect() {
+        format!("can't connect to {host}")
+    } else if let Some(status) = e.status() {
+        format!("{host} answered {status}")
+    } else {
+        format!("http error: {e}")
     }
 }

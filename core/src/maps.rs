@@ -18,22 +18,18 @@
 //! The folder layout differs between mod versions and was not verified on a
 //! real install, so the roots are configurable in [`MapSettings`].
 
-use crate::client::{MapFile, MapManifest, SyncClient};
+use crate::client::{FileEntry, Store, SyncClient, Tree};
 use crate::error::{Error, IoContext, Result};
+use crate::files::{batches, now_ms, read_blob_tar, sha256_hex, upload_new, valid_path, write_into, HashCache};
+use crate::launcher::is_safe_component;
 use crate::manifest::slugify;
+use crate::pack::pack_maps;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha1::Digest as _;
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
-/// Largest single map file that is synced.
-pub const MAX_MAP_FILE: u64 = 64 * 1024 * 1024;
-/// Target size of one blob upload/download batch.
-pub const BATCH_BYTES: u64 = 32 * 1024 * 1024;
-/// Max blobs in one batch.
-pub const BATCH_ENTRIES: usize = 512;
 /// Local backups kept per map item.
 pub const KEEP_MAP_BACKUPS: usize = 10;
 const MAX_ATTEMPTS: usize = 4;
@@ -61,6 +57,18 @@ impl Default for MapSettings {
     }
 }
 
+impl MapSettings {
+    /// Folders of a mod in the game dir, without unsafe ones.
+    fn roots(&self, kind: MapMod) -> Vec<&String> {
+        let all = match kind {
+            MapMod::JourneyMap => &self.journeymap_roots,
+            MapMod::XaeroMinimap => &self.xaero_minimap_roots,
+            MapMod::XaeroWorldMap => &self.xaero_worldmap_roots,
+        };
+        all.iter().filter(|r| safe_root(r)).collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MapMod {
@@ -70,6 +78,16 @@ pub enum MapMod {
 }
 
 impl MapMod {
+    const ALL: [MapMod; 3] = [MapMod::JourneyMap, MapMod::XaeroMinimap, MapMod::XaeroWorldMap];
+
+    /// Folders between the root and the worlds.
+    fn scopes(self) -> &'static [Option<&'static str>] {
+        match self {
+            MapMod::JourneyMap => &[Some("sp"), Some("mp")],
+            _ => &[None],
+        }
+    }
+
     fn tag(self) -> &'static str {
         match self {
             MapMod::JourneyMap => "jm",
@@ -87,14 +105,20 @@ impl MapMod {
     }
 }
 
-/// One syncable map: a mod's data folder for one world or server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One syncable map: a mod's data folder for one world or server. The pack
+/// lists them for the other computers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct MapItem {
     pub kind: MapMod,
     /// JourneyMap only: `sp` (singleplayer) or `mp` (multiplayer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// The folder from the settings it is in.
+    pub root: String,
     /// World or server folder name as the mod wrote it.
     pub name: String,
+    /// Where it is on this computer.
+    #[serde(skip)]
     pub dir: PathBuf,
 }
 
@@ -120,6 +144,20 @@ impl MapItem {
             _ => format!("{} ({})", self.kind.label(), self.name),
         }
     }
+
+    /// The same map, whichever folder it is in.
+    pub(crate) fn same_map(&self, other: &MapItem) -> bool {
+        (self.kind, &self.scope, &self.name) == (other.kind, &other.scope, &other.name)
+    }
+
+    /// For entries that come from the server.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.kind.scopes().contains(&self.scope.as_deref()) && is_map_name(&self.name)
+    }
+}
+
+fn is_map_name(name: &str) -> bool {
+    !name.starts_with('.') && is_safe_component(name)
 }
 
 /// A root from settings: relative, no `..`, no drive prefix.
@@ -137,7 +175,7 @@ fn subdirs(dir: &Path) -> Vec<String> {
         // DirEntry::file_type does not follow symlinks.
         .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| !n.starts_with('.') && crate::launcher::is_safe_component(n))
+        .filter(|n| is_map_name(n))
         .collect();
     out.sort();
     out
@@ -147,35 +185,43 @@ fn subdirs(dir: &Path) -> Vec<String> {
 /// same world name, the first root wins.
 pub fn list_map_items(game_dir: &Path, cfg: &MapSettings) -> Vec<MapItem> {
     let mut out: Vec<MapItem> = Vec::new();
-    if !cfg.enabled {
-        return out;
-    }
-    let mut seen = BTreeSet::new();
-    let mut push = |out: &mut Vec<MapItem>, item: MapItem| {
-        if seen.insert((item.kind, item.scope.clone(), item.name.clone())) {
-            out.push(item);
-        }
-    };
-    for root in cfg.journeymap_roots.iter().filter(|r| safe_root(r)) {
-        for scope in ["sp", "mp"] {
-            let base = game_dir.join(root).join(scope);
-            for name in subdirs(&base) {
-                let dir = base.join(&name);
-                push(&mut out, MapItem { kind: MapMod::JourneyMap, scope: Some(scope.into()), name, dir });
+    for kind in MapMod::ALL.into_iter().filter(|_| cfg.enabled) {
+        for root in cfg.roots(kind) {
+            for scope in kind.scopes() {
+                let mut base = game_dir.join(root);
+                base.extend(scope);
+                for name in subdirs(&base) {
+                    let dir = base.join(&name);
+                    let item = MapItem { kind, scope: scope.map(String::from), root: root.clone(), name, dir };
+                    if !out.iter().any(|o| o.same_map(&item)) {
+                        out.push(item);
+                    }
+                }
             }
         }
     }
-    for (kind, roots) in [
-        (MapMod::XaeroMinimap, &cfg.xaero_minimap_roots),
-        (MapMod::XaeroWorldMap, &cfg.xaero_worldmap_roots),
-    ] {
-        for root in roots.iter().filter(|r| safe_root(r)) {
-            let base = game_dir.join(root);
-            for name in subdirs(&base) {
-                let dir = base.join(&name);
-                push(&mut out, MapItem { kind, scope: None, name, dir });
-            }
+    out
+}
+
+/// Maps of an instance: the folders that exist here, and those that other
+/// computers added to the pack. A map mod only makes its folder when it runs,
+/// so on a new computer there are none of its own yet.
+pub fn map_items(game_dir: &Path, cfg: &MapSettings, pack_dir: &Path) -> Vec<MapItem> {
+    let mut out = list_map_items(game_dir, cfg);
+    for mut item in pack_maps(pack_dir).into_iter().filter(|_| cfg.enabled) {
+        // Only ever into a folder from this computer's settings.
+        let roots = cfg.roots(item.kind);
+        let Some(root) = roots.iter().find(|r| ***r == item.root).or(roots.first()) else { continue };
+        let mut dir = game_dir.join(root);
+        dir.extend(&item.scope);
+        dir.push(&item.name);
+        // A file or link with that name is not a map, and stays as it is.
+        if out.iter().any(|o| o.same_map(&item)) || dir.symlink_metadata().is_ok() {
+            continue;
         }
+        item.root = root.to_string();
+        item.dir = dir;
+        out.push(item);
     }
     out
 }
@@ -213,96 +259,9 @@ pub fn classify(kind: MapMod, rel: &str) -> FileClass {
     }
 }
 
-/// A path from a (possibly untrusted) map manifest: `/`-separated, relative,
-/// every component a safe file name.
-pub fn valid_map_path(rel: &str) -> bool {
-    !rel.is_empty()
-        && rel.len() <= 512
-        && !rel.contains('\\')
-        && rel.split('/').all(crate::launcher::is_safe_component)
-}
-
-fn mtime_ms(meta: &std::fs::Metadata) -> i64 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = std::fs::File::open(path).at(path)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h).at(path)?;
-    Ok(hex::encode(h.finalize()))
-}
-
-/// Hashes of local files keyed by path, reused while size and mtime match.
-#[derive(Debug, Default, Serialize, Deserialize)]
-pub struct HashCache {
-    files: BTreeMap<String, (u64, i64, String)>,
-}
-
-impl HashCache {
-    pub fn load(path: &Path) -> Self {
-        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).at(parent)?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?).at(&tmp)?;
-        std::fs::rename(&tmp, path).at(path)
-    }
-
-    fn remember(&mut self, item_dir: &Path, rel: &str, sha: &str) {
-        if let Ok(meta) = std::fs::metadata(item_dir.join(rel)) {
-            self.files.insert(rel.to_string(), (meta.len(), mtime_ms(&meta), sha.to_string()));
-        }
-    }
-}
-
 /// Scan a map item into a manifest. Symlinks are not followed.
-pub fn scan(item: &MapItem, cache: &mut HashCache) -> Result<MapManifest> {
-    let mut out = MapManifest::new();
-    let mut fresh = BTreeMap::new();
-    for e in walkdir::WalkDir::new(&item.dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
-        if !e.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = e.path().strip_prefix(&item.dir) else { continue };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if !valid_map_path(&rel) || classify(item.kind, &rel) == FileClass::Skip {
-            continue;
-        }
-        let meta = e.metadata().map_err(|err| Error::Invalid(err.to_string()))?;
-        if meta.len() > MAX_MAP_FILE {
-            tracing::warn!("skipping {rel}: larger than {MAX_MAP_FILE} bytes");
-            continue;
-        }
-        let (size, mtime) = (meta.len(), mtime_ms(&meta));
-        let sha = match cache.files.get(&rel) {
-            Some((s, m, sha)) if *s == size && *m == mtime => sha.clone(),
-            _ => sha256_file(e.path())?,
-        };
-        fresh.insert(rel.clone(), (size, mtime, sha.clone()));
-        out.insert(rel, MapFile { sha256: sha, size, mtime });
-    }
-    cache.files = fresh;
-    Ok(out)
+pub fn scan(item: &MapItem, cache: &mut HashCache) -> Result<Tree> {
+    crate::files::scan(&item.dir, cache, |rel| classify(item.kind, rel) != FileClass::Skip)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,11 +272,11 @@ pub enum Decision {
     Merge,
 }
 
-fn local_is_newer(l: &MapFile, r: &MapFile) -> bool {
+fn local_is_newer(l: &FileEntry, r: &FileEntry) -> bool {
     l.mtime > r.mtime || (l.mtime == r.mtime && l.sha256 > r.sha256)
 }
 
-pub fn decide(class: FileClass, local: Option<&MapFile>, remote: Option<&MapFile>) -> Option<Decision> {
+pub fn decide(class: FileClass, local: Option<&FileEntry>, remote: Option<&FileEntry>) -> Option<Decision> {
     Some(match (local, remote) {
         (None, None) => return None,
         (Some(_), None) => Decision::Local,
@@ -468,41 +427,6 @@ fn merge_xaero(newer: &str, older: &str) -> String {
 
 // ------------------------------------------------------------- local files
 
-fn check_no_symlinks(item_dir: &Path, target: &Path) -> Result<()> {
-    let rel = target.strip_prefix(item_dir).map_err(|_| Error::Invalid("path escapes map folder".into()))?;
-    let mut cur = item_dir.to_path_buf();
-    for c in rel.components() {
-        cur.push(c);
-        match std::fs::symlink_metadata(&cur) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(Error::Invalid(format!("refusing to write through symlink {}", cur.display())))
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Write a file inside the item atomically and set its mtime.
-fn write_into(item_dir: &Path, rel: &str, bytes: &[u8], mtime: i64) -> Result<()> {
-    if !valid_map_path(rel) {
-        return Err(Error::Invalid(format!("unsafe map path {rel:?}")));
-    }
-    let target = item_dir.join(rel);
-    check_no_symlinks(item_dir, &target)?;
-    let parent = target.parent().expect("has parent");
-    std::fs::create_dir_all(parent).at(parent)?;
-    let name = target.file_name().expect("file name").to_string_lossy();
-    let tmp = parent.join(format!(".{name}.mcsync-tmp"));
-    {
-        let mut f = std::fs::File::create(&tmp).at(&tmp)?;
-        std::io::Write::write_all(&mut f, bytes).at(&tmp)?;
-        let t = std::time::UNIX_EPOCH + std::time::Duration::from_millis(mtime.max(0) as u64);
-        f.set_modified(t).at(&tmp)?;
-    }
-    std::fs::rename(&tmp, &target).at(&target)
-}
-
 /// Save the current local copies of `rels` into a new `tar.zst` under
 /// `backup_dir`, then prune old backups.
 pub fn backup_files(item_dir: &Path, rels: &[String], backup_dir: &Path) -> Result<Option<PathBuf>> {
@@ -537,60 +461,6 @@ pub fn backup_files(item_dir: &Path, rels: &[String], backup_dir: &Path) -> Resu
         std::fs::remove_file(&p).at(&p)?;
     }
     Ok(Some(out))
-}
-
-// -------------------------------------------------------------- blob tars
-
-/// A plain tar of blobs, each named by its sha256.
-pub fn blob_tar(blobs: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
-    let mut b = tar::Builder::new(Vec::new());
-    for (sha, data) in blobs {
-        let mut h = tar::Header::new_gnu();
-        h.set_size(data.len() as u64);
-        h.set_mode(0o644);
-        h.set_entry_type(tar::EntryType::Regular);
-        b.append_data(&mut h, sha, data.as_slice()).map_err(|e| Error::Invalid(e.to_string()))?;
-    }
-    b.into_inner().map_err(|e| Error::Invalid(e.to_string()))
-}
-
-/// Read a blob tar, checking every name is a sha256 that matches its data.
-pub fn read_blob_tar(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut out = BTreeMap::new();
-    let mut ar = tar::Archive::new(bytes);
-    for entry in ar.entries().map_err(|e| Error::Invalid(e.to_string()))? {
-        let mut entry = entry.map_err(|e| Error::Invalid(e.to_string()))?;
-        if !entry.header().entry_type().is_file() || entry.size() > MAX_MAP_FILE {
-            return Err(Error::Invalid("bad entry in blob batch".into()));
-        }
-        let name = entry.path().map_err(|e| Error::Invalid(e.to_string()))?.to_string_lossy().into_owned();
-        let mut data = Vec::with_capacity(entry.size() as usize);
-        std::io::Read::read_to_end(&mut entry, &mut data).map_err(|e| Error::Invalid(e.to_string()))?;
-        if sha256_hex(&data) != name {
-            return Err(Error::Invalid(format!("blob {name} does not match its hash")));
-        }
-        out.insert(name, data);
-    }
-    Ok(out)
-}
-
-/// Split items into batches of at most [`BATCH_BYTES`] / [`BATCH_ENTRIES`].
-fn batches<T: Clone>(items: &[(T, u64)]) -> Vec<Vec<T>> {
-    let mut out = Vec::new();
-    let mut cur = Vec::new();
-    let mut size = 0;
-    for (it, sz) in items {
-        if !cur.is_empty() && (size + sz > BATCH_BYTES || cur.len() >= BATCH_ENTRIES) {
-            out.push(std::mem::take(&mut cur));
-            size = 0;
-        }
-        cur.push(it.clone());
-        size += sz;
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
 }
 
 // -------------------------------------------------------------------- sync
@@ -657,11 +527,11 @@ async fn sync_attempt(
     report: &mut MapReport,
 ) -> Result<Attempt> {
     let local = scan(item, cache)?;
-    let (rev, remote) = match client.map(id).await? {
+    let (rev, remote) = match client.tree(Store::Maps, id).await? {
         Some(m) => (m.revision, m.files),
-        None => (0, MapManifest::new()),
+        None => (0, Tree::new()),
     };
-    if let Some(bad) = remote.keys().find(|p| !valid_map_path(p)) {
+    if let Some(bad) = remote.keys().find(|p| !valid_path(p)) {
         return Err(Error::Invalid(format!("server sent unsafe map path {bad:?}")));
     }
 
@@ -687,7 +557,7 @@ async fn sync_attempt(
     }
 
     // Apply remote changes batch by batch.
-    let mut new = MapManifest::new();
+    let mut new = Tree::new();
     let need: Vec<(String, u64)> = decisions
         .iter()
         .filter(|(_, (_, d))| matches!(d, Decision::Remote | Decision::Merge))
@@ -696,7 +566,7 @@ async fn sync_attempt(
     for batch in batches(&need) {
         let shas: Vec<String> =
             batch.iter().map(|p| remote[p].sha256.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-        let blobs = read_blob_tar(&client.map_fetch(id, &shas).await?)?;
+        let blobs = read_blob_tar(&client.fetch(Store::Maps, id, &shas).await?)?;
         for path in batch {
             let r = &remote[&path];
             let data = blobs
@@ -733,7 +603,7 @@ async fn sync_attempt(
                 let mtime = now_ms().max(l.mtime).max(r.mtime);
                 write_into(&item.dir, &path, &m.bytes, mtime)?;
                 cache.remember(&item.dir, &path, &sha);
-                new.insert(path, MapFile { sha256: sha, size: m.bytes.len() as u64, mtime });
+                new.insert(path, FileEntry { sha256: sha, size: m.bytes.len() as u64, mtime });
             }
         }
     }
@@ -754,37 +624,12 @@ async fn sync_attempt(
         return Ok(Attempt::Done);
     }
 
-    // Upload blobs the server doesn't have yet.
-    let remote_shas: BTreeSet<&str> = remote.values().map(|f| f.sha256.as_str()).collect();
-    let mut by_sha: BTreeMap<String, (String, u64)> = BTreeMap::new();
-    for (path, f) in &new {
-        if !remote_shas.contains(f.sha256.as_str()) {
-            by_sha.entry(f.sha256.clone()).or_insert((path.clone(), f.size));
-        }
-    }
-    let candidates: Vec<String> = by_sha.keys().cloned().collect();
-    let mut missing = Vec::new();
-    for chunk in candidates.chunks(4096) {
-        missing.extend(client.map_missing(id, chunk).await?);
-    }
-    let sized: Vec<(String, u64)> =
-        missing.iter().filter_map(|s| by_sha.get(s).map(|(_, size)| (s.clone(), *size))).collect();
-    for batch in batches(&sized) {
-        let mut blobs = Vec::with_capacity(batch.len());
-        for sha in batch {
-            let (path, _) = &by_sha[&sha];
-            let p = item.dir.join(path);
-            let data = std::fs::read(&p).at(&p)?;
-            if sha256_hex(&data) != sha {
-                return Ok(Attempt::Retry); // the game wrote it meanwhile
-            }
-            blobs.push((sha, data));
-        }
-        client.map_upload(id, blob_tar(&blobs)?).await?;
-        report.uploaded += blobs.len();
+    match upload_new(client, Store::Maps, id, &item.dir, &new, &remote).await? {
+        Some(n) => report.uploaded += n,
+        None => return Ok(Attempt::Retry), // the game wrote a file meanwhile
     }
 
-    match client.map_commit(id, rev, &new).await {
+    match client.commit(Store::Maps, id, rev, &new).await {
         Ok(r) => {
             report.revision = r;
             Ok(Attempt::Done)
@@ -799,8 +644,8 @@ async fn sync_attempt(
 mod tests {
     use super::*;
 
-    fn f(sha: &str, mtime: i64) -> MapFile {
-        MapFile { sha256: sha.into(), size: 1, mtime }
+    fn f(sha: &str, mtime: i64) -> FileEntry {
+        FileEntry { sha256: sha.into(), size: 1, mtime }
     }
 
     #[test]
@@ -837,6 +682,41 @@ mod tests {
     }
 
     #[test]
+    fn maps_from_the_pack_only_go_where_maps_belong() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, pack) = (tmp.path().join("game"), tmp.path().join("pack"));
+        std::fs::create_dir_all(game.join("journeymap/data/sp/Here")).unwrap();
+        std::fs::create_dir_all(game.join("journeymap/data/mp")).unwrap();
+        std::fs::write(game.join("journeymap/data/mp/A file"), "").unwrap();
+        std::fs::create_dir_all(&pack).unwrap();
+        let list = serde_json::json!([
+            { "kind": "journey-map", "scope": "sp", "root": "journeymap/data", "name": "Here" },
+            { "kind": "journey-map", "scope": "sp", "root": "journeymap/data", "name": "New" },
+            { "kind": "journey-map", "scope": "mp", "root": "journeymap/data", "name": "A file" },
+            { "kind": "journey-map", "scope": "mp", "root": "../../elsewhere", "name": "Server" },
+            { "kind": "journey-map", "scope": "..", "root": "journeymap/data", "name": "Bad" },
+            { "kind": "journey-map", "root": "journeymap/data", "name": "Bad" },
+            { "kind": "xaero-minimap", "root": "XaeroWaypoints", "name": "New" },
+            { "kind": "xaero-minimap", "scope": "sp", "root": "XaeroWaypoints", "name": "Bad" },
+            { "kind": "xaero-world-map", "root": "xaero/world-map", "name": "../Bad" },
+            { "kind": "xaero-world-map", "root": "xaero/world-map", "name": ".Bad" },
+        ]);
+        std::fs::write(pack.join("maps.json"), list.to_string()).unwrap();
+        let found = |cfg: &MapSettings| -> Vec<String> {
+            let rel = |i: &MapItem| i.dir.strip_prefix(&game).unwrap().to_string_lossy().replace('\\', "/");
+            map_items(&game, cfg, &pack).iter().map(rel).collect()
+        };
+        assert_eq!(
+            found(&MapSettings::default()),
+            ["journeymap/data/sp/Here", "journeymap/data/sp/New", "journeymap/data/mp/Server", "XaeroWaypoints/New"]
+        );
+        // Other folders in the settings of this computer.
+        let own = MapSettings { journeymap_roots: vec!["jm".into()], xaero_minimap_roots: vec![], ..Default::default() };
+        assert_eq!(found(&own), ["jm/sp/Here", "jm/sp/New", "jm/mp/A file", "jm/mp/Server"]);
+        assert!(found(&MapSettings { enabled: false, ..Default::default() }).is_empty());
+    }
+
+    #[test]
     fn classification() {
         use FileClass::*;
         assert_eq!(classify(MapMod::JourneyMap, "overworld/day/0,0.png"), NewestWins);
@@ -848,15 +728,6 @@ mod tests {
         assert_eq!(classify(MapMod::XaeroMinimap, "mw$default_1.txt"), XaeroWaypoints);
         assert_eq!(classify(MapMod::XaeroWorldMap, "null/mw$default/0_0.zip"), NewestWins);
         assert_eq!(classify(MapMod::XaeroWorldMap, "cache/0_0.xwmc"), Skip);
-    }
-
-    #[test]
-    fn map_paths() {
-        assert!(valid_map_path("overworld/day/0,0.png"));
-        assert!(valid_map_path("mw$default_1.txt"));
-        for bad in ["", "../x", "a/../b", "/abs", "C:/x", "a\\b", "a//b", "con/x", "./x"] {
-            assert!(!valid_map_path(bad), "{bad:?}");
-        }
     }
 
     #[test]
@@ -915,26 +786,6 @@ mod tests {
         assert_eq!(out.matches("waypoint:Home:").count(), 1);
         assert!(out.contains("waypoint:Home:H:1:64:2:0:"));
         assert!(out.contains("waypoint:Nether hub:"));
-    }
-
-    #[test]
-    fn blob_tar_roundtrip_and_tamper_check() {
-        let data = b"tile".to_vec();
-        let sha = sha256_hex(&data);
-        let tar = blob_tar(&[(sha.clone(), data.clone())]).unwrap();
-        assert_eq!(read_blob_tar(&tar).unwrap()[&sha], data);
-        let bad = blob_tar(&[("0".repeat(64), data)]).unwrap();
-        assert!(read_blob_tar(&bad).is_err());
-    }
-
-    #[test]
-    fn writes_stay_inside_and_set_mtime() {
-        let tmp = tempfile::tempdir().unwrap();
-        write_into(tmp.path(), "overworld/day/0,0.png", b"px", 1_600_000_000_000).unwrap();
-        let meta = std::fs::metadata(tmp.path().join("overworld/day/0,0.png")).unwrap();
-        assert_eq!(mtime_ms(&meta), 1_600_000_000_000);
-        assert!(write_into(tmp.path(), "../evil.png", b"x", 0).is_err());
-        assert!(!tmp.path().parent().unwrap().join("evil.png").exists());
     }
 
     #[test]

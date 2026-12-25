@@ -5,11 +5,13 @@
 //! `modrinth`, `manual`) are ignored by other `.mrpack` importers, so a pack
 //! directory zipped up is a valid `.mrpack`.
 //!
-//! Pack directory layout (one per pack in the git repo):
+//! Pack layout, the same on the server, in the local mirror and in the
+//! optional git backup:
 //! ```text
-//! packs/<slug>/modrinth.index.json
-//! packs/<slug>/overrides/config/...
-//! packs/<slug>/overrides/options.txt
+//! <slug>/modrinth.index.json
+//! <slug>/worlds.json, <slug>/maps.json
+//! <slug>/overrides/config/...
+//! <slug>/overrides/options.txt
 //! ```
 
 use crate::error::{Error, IoContext, Result};
@@ -41,6 +43,16 @@ impl LoaderKind {
             LoaderKind::Quilt => Some("quilt-loader"),
             LoaderKind::Forge => Some("forge"),
             LoaderKind::NeoForge => Some("neoforge"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LoaderKind::Vanilla => "Vanilla",
+            LoaderKind::Fabric => "Fabric",
+            LoaderKind::Quilt => "Quilt",
+            LoaderKind::Forge => "Forge",
+            LoaderKind::NeoForge => "NeoForge",
         }
     }
 
@@ -182,6 +194,20 @@ pub struct Manifest {
     pub files: Vec<PackFile>,
     /// `.mrpack` dependencies: `minecraft` plus one loader key.
     pub dependencies: BTreeMap<String, String>,
+    /// Random id given when the pack is first uploaded, so a pack that was
+    /// started over is not mistaken for the old one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+}
+
+/// The mod loader named in `.mrpack` dependencies.
+pub fn loader_in(dependencies: &BTreeMap<String, String>) -> Loader {
+    for kind in [LoaderKind::NeoForge, LoaderKind::Forge, LoaderKind::Fabric, LoaderKind::Quilt] {
+        if let Some(v) = dependencies.get(kind.mrpack_key().unwrap()) {
+            return Loader { kind, version: Some(v.clone()) };
+        }
+    }
+    Loader { kind: LoaderKind::Vanilla, version: None }
 }
 
 impl Manifest {
@@ -199,6 +225,7 @@ impl Manifest {
             summary: Some("Synced by mcsync".into()),
             files: Vec::new(),
             dependencies,
+            sync_id: None,
         }
     }
 
@@ -207,12 +234,7 @@ impl Manifest {
     }
 
     pub fn loader(&self) -> Loader {
-        for kind in [LoaderKind::NeoForge, LoaderKind::Forge, LoaderKind::Fabric, LoaderKind::Quilt] {
-            if let Some(v) = self.dependencies.get(kind.mrpack_key().unwrap()) {
-                return Loader { kind, version: Some(v.clone()) };
-            }
-        }
-        Loader { kind: LoaderKind::Vanilla, version: None }
+        loader_in(&self.dependencies)
     }
 
     pub fn manual_files(&self) -> impl Iterator<Item = &PackFile> {
@@ -251,15 +273,20 @@ impl Manifest {
     pub fn save(&self, pack_dir: &Path) -> Result<()> {
         std::fs::create_dir_all(pack_dir).at(pack_dir)?;
         let path = pack_dir.join(INDEX_FILE);
+        std::fs::write(&path, self.to_json()?).at(&path)
+    }
+
+    /// File content of the index, with a stable order.
+    pub fn to_json(&self) -> Result<String> {
         let mut files = self.files.clone();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let sorted = Manifest { files, ..self.clone() };
-        let text = serde_json::to_string_pretty(&sorted)? + "\n";
-        std::fs::write(&path, text).at(&path)
+        Ok(serde_json::to_string_pretty(&sorted)? + "\n")
     }
 }
 
-/// Turn a display name into a filesystem/URL safe slug.
+/// Turn a display name into a filesystem/URL safe slug. A slug is its own
+/// slug.
 pub fn slugify(name: &str) -> String {
     let mut out = String::new();
     let mut dash = false;
@@ -272,13 +299,13 @@ pub fn slugify(name: &str) -> String {
             dash = true;
         }
     }
+    out.truncate(64);
     while out.ends_with('-') {
         out.pop();
     }
     if out.is_empty() {
         out.push_str("pack");
     }
-    out.truncate(64);
     out
 }
 
@@ -300,7 +327,7 @@ pub fn write_mrpack(pack_dir: &Path, out: &Path) -> Result<PathBuf> {
 
     let overrides = pack_dir.join(OVERRIDES_DIR);
     if overrides.is_dir() {
-        for entry in crate::pack::walk_repo_dir(&overrides) {
+        for entry in crate::pack::walk_pack_dir(&overrides) {
             let rel = entry.path().strip_prefix(pack_dir).expect("walk under pack dir");
             let name = rel.to_string_lossy().replace('\\', "/");
             zip.start_file(name, opts)?;
@@ -361,5 +388,8 @@ mod tests {
     fn slugs() {
         assert_eq!(slugify("Otherworld [Dungeons & Dragons]"), "otherworld-dungeons-dragons");
         assert_eq!(slugify("!!!"), "pack");
+        let long = slugify(&format!("{} b", "a".repeat(63)));
+        assert_eq!(long, "a".repeat(63));
+        assert_eq!(slugify(&long), long);
     }
 }

@@ -1,17 +1,22 @@
 //! Prism Launcher format, shared by PineconeMC (formerly ElyPrismLauncher).
 //!
 //! `<data>/instances/<folder>/instance.cfg` + `mmc-pack.json`, game files in
-//! `minecraft/` or `.minecraft/`. The data dir may relocate instances via
-//! `InstanceDir=` in `prismlauncher.cfg`.
+//! `minecraft/` or `.minecraft/`. `prismlauncher.cfg` can name another folder
+//! for the instances (`InstanceDir`) and, since Prism 12, more of them
+//! (`AdditionalInstanceDirs`, a JSON list).
 
 use super::{
-    parse_ini, unique_dir, user_data_dir, Instance, Launcher, LauncherKind, NewInstance,
+    parse_ini, quote, unique_dir, user_data_dir, Instance, Launcher, LauncherKind, NewInstance,
     WriteOutcome,
 };
 use crate::error::{Error, IoContext, Result};
 use crate::manifest::{Loader, LoaderKind};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Settings files, newest name first: PineconeMC keeps the ones from before
+/// it was renamed, and from Prism, but no longer reads them.
+const CONFIG_FILES: &[&str] = &["pineconemc.cfg", "elyprismlauncher.cfg", "prismlauncher.cfg"];
 
 /// Folder names of Prism-format launchers, in detection order.
 pub const KNOWN_DATA_DIRS: &[&str] = &["PineconeMC", "ElyPrismLauncher", "PrismLauncher"];
@@ -27,7 +32,8 @@ const LOADER_UIDS: &[(&str, LoaderKind)] = &[
 pub struct PrismLauncher {
     label: String,
     data_dir: PathBuf,
-    instances_dir: PathBuf,
+    /// The main folder, where new instances go, and then the additional ones.
+    instance_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,31 +59,35 @@ impl PrismLauncher {
     /// Open a Prism-format data dir. Returns None if it has no `instances`
     /// folder and no launcher config.
     pub fn open(data_dir: &Path) -> Option<Self> {
-        let cfg = ["prismlauncher.cfg", "pineconemc.cfg", "elyprismlauncher.cfg"]
+        let cfg = CONFIG_FILES
             .iter()
             .map(|n| data_dir.join(n))
             .find(|p| p.is_file());
-        let instances_dir = cfg
+        let settings = cfg
             .as_ref()
             .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| parse_ini(&t).get("InstanceDir").cloned())
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                let p = PathBuf::from(s);
-                if p.is_absolute() {
-                    p
-                } else {
-                    data_dir.join(p)
-                }
-            })
-            .unwrap_or_else(|| data_dir.join("instances"));
-        if cfg.is_none() && !instances_dir.is_dir() {
+            .map(|t| parse_ini(&t))
+            .unwrap_or_default();
+        let main = settings.get("InstanceDir").filter(|d| !d.is_empty()).cloned();
+        let more: Vec<String> = settings
+            .get("AdditionalInstanceDirs")
+            .and_then(|list| serde_json::from_str(list).ok())
+            .unwrap_or_default();
+        let mut instance_dirs: Vec<PathBuf> = Vec::new();
+        for dir in std::iter::once(main.unwrap_or_else(|| "instances".into())).chain(more) {
+            // Joining an absolute path gives just that path.
+            let dir = data_dir.join(dir);
+            if !instance_dirs.contains(&dir) {
+                instance_dirs.push(dir);
+            }
+        }
+        if cfg.is_none() && !instance_dirs[0].is_dir() {
             return None;
         }
         Some(PrismLauncher {
             label: label_for(data_dir),
             data_dir: data_dir.to_path_buf(),
-            instances_dir,
+            instance_dirs,
         })
     }
 
@@ -102,10 +112,6 @@ impl PrismLauncher {
             .collect()
     }
 
-    pub fn instances_dir(&self) -> &Path {
-        &self.instances_dir
-    }
-
     fn read_dir_instance(&self, dir: &Path) -> Result<Instance> {
         let cfg_path = dir.join("instance.cfg");
         let cfg = parse_ini(&std::fs::read_to_string(&cfg_path).at(&cfg_path)?);
@@ -120,7 +126,8 @@ impl PrismLauncher {
             Err(_) => (None, Loader { kind: LoaderKind::Vanilla, version: None }),
         };
 
-        let game_dir = [".minecraft", "minecraft"]
+        // Prism prefers `minecraft` if there are both.
+        let game_dir = ["minecraft", ".minecraft"]
             .iter()
             .map(|n| dir.join(n))
             .find(|p| p.is_dir())
@@ -218,21 +225,28 @@ impl Launcher for PrismLauncher {
     }
 
     fn list_instances(&self) -> Result<Vec<Instance>> {
-        let mut out = Vec::new();
-        let entries = match std::fs::read_dir(&self.instances_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-            Err(e) => return Err(e).at(&self.instances_dir),
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let hidden = entry.file_name().to_string_lossy().starts_with(['_', '.']);
-            if hidden || !path.join("instance.cfg").is_file() {
-                continue;
-            }
-            match self.read_dir_instance(&path) {
-                Ok(i) => out.push(i),
-                Err(e) => tracing::warn!("skipping {}: {e}", path.display()),
+        let mut out: Vec<Instance> = Vec::new();
+        for (n, dir) in self.instance_dirs.iter().enumerate() {
+            let entries = match std::fs::read_dir(dir) {
+                Ok(e) => e,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) if n == 0 => return Err(e).at(dir),
+                Err(e) => {
+                    tracing::warn!("skipping {}: {e}", dir.display());
+                    continue;
+                }
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let id = entry.file_name().to_string_lossy().into_owned();
+                // Prism ignores a name that an earlier folder already has.
+                if id.starts_with(['_', '.']) || !path.join("instance.cfg").is_file() || out.iter().any(|i| i.id == id) {
+                    continue;
+                }
+                match self.read_dir_instance(&path) {
+                    Ok(i) => out.push(i),
+                    Err(e) => tracing::warn!("skipping {}: {e}", path.display()),
+                }
             }
         }
         out.sort_by_key(|a| a.name.to_lowercase());
@@ -243,11 +257,8 @@ impl Launcher for PrismLauncher {
         if !super::is_safe_component(id) {
             return Err(Error::Invalid(format!("bad instance id {id}")));
         }
-        let dir = self.instances_dir.join(id);
-        if !dir.join("instance.cfg").is_file() {
-            return Err(Error::NotFound(format!("{} instance '{id}'", self.label)));
-        }
-        self.read_dir_instance(&dir)
+        let dir = self.instance_dirs.iter().map(|d| d.join(id)).find(|d| d.join("instance.cfg").is_file());
+        self.read_dir_instance(&dir.ok_or_else(|| Error::NotFound(format!("{} instance '{id}'", self.label)))?)
     }
 
     fn write_instance(&self, spec: &NewInstance) -> Result<WriteOutcome> {
@@ -255,15 +266,16 @@ impl Launcher for PrismLauncher {
             .manifest
             .mc_version()
             .ok_or_else(|| Error::Invalid("manifest has no minecraft version".into()))?;
-        std::fs::create_dir_all(&self.instances_dir).at(&self.instances_dir)?;
-        let dir = unique_dir(&self.instances_dir, spec.name);
+        let instances = &self.instance_dirs[0];
+        std::fs::create_dir_all(instances).at(instances)?;
+        let dir = unique_dir(instances, spec.name);
         std::fs::create_dir(&dir).at(&dir)?;
         let game_dir = dir.join("minecraft");
         std::fs::create_dir(&game_dir).at(&game_dir)?;
 
         let cfg = format!(
             "[General]\nConfigVersion=1.2\nInstanceType=OneSix\niconKey=default\nname={}\n",
-            spec.name.replace(['\r', '\n'], " ")
+            quote(spec.name)
         );
         std::fs::write(dir.join("instance.cfg"), cfg).at(&dir)?;
         let pack = mmc_pack_for(mc, &spec.manifest.loader());

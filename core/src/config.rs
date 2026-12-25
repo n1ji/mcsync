@@ -1,11 +1,19 @@
 //! Settings (plain TOML, no secrets) and secrets (OS keychain).
 
+use crate::client::SyncClient;
 use crate::error::{Error, IoContext, Result};
 use crate::launcher::LauncherOverrides;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-const KEYRING_SERVICE: &str = "mcsync";
+/// Settings in another folder get their own keychain entries, so one server
+/// is never sent the token of another.
+fn keyring_service() -> String {
+    match std::env::var_os("MCSYNC_CONFIG_DIR") {
+        Some(dir) => format!("mcsync {}", Path::new(&dir).display()),
+        None => "mcsync".into(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -39,7 +47,7 @@ impl Secret {
                 return Ok(Some(v));
             }
         }
-        match keyring::Entry::new(KEYRING_SERVICE, self.account())?.get_password() {
+        match keyring::Entry::new(&keyring_service(), self.account())?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.into()),
@@ -47,7 +55,7 @@ impl Secret {
     }
 
     pub fn set(self, value: &str) -> Result<()> {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, self.account())?;
+        let entry = keyring::Entry::new(&keyring_service(), self.account())?;
         if value.is_empty() {
             match entry.delete_credential() {
                 Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
@@ -66,16 +74,18 @@ impl Secret {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Base URL of the world server, e.g. `https://mcsync.example.com`.
+    /// Base URL of the sync server, e.g. `https://mcsync.example.com`.
     pub server_url: Option<String>,
-    /// Remote URL of the pack manifest repo.
+    /// Optional git repo that packs are backed up to after each sync.
     pub git_repo_url: Option<String>,
-    /// Local checkout of the pack repo.
+    /// Local checkout of the backup repo.
     pub repo_dir: PathBuf,
     /// Where `.mrpack` / CurseForge zips are written.
     pub export_dir: PathBuf,
     pub launchers: LauncherOverrides,
-    /// Pull + lock before launch, push + unlock on exit.
+    /// Notice games started straight from a launcher: lock their worlds
+    /// and upload when they close. (They can't be updated before they
+    /// start; that needs the Play button.)
     pub auto_mode: bool,
     /// JourneyMap / Xaero map sync.
     pub maps: crate::maps::MapSettings,
@@ -121,6 +131,18 @@ impl Settings {
 
     pub fn load() -> Result<Self> {
         Self::load_from(&Self::path())
+    }
+
+    pub fn is_paired(&self) -> bool {
+        self.server_url.is_some() && Secret::DeviceToken.is_set()
+    }
+
+    /// Client for the server this computer is paired with.
+    pub fn connect(&self) -> Result<SyncClient> {
+        match (self.server_url.as_deref(), Secret::DeviceToken.get()?) {
+            (Some(url), Some(token)) => SyncClient::new(url, &token),
+            _ => Err(Error::Invalid("This computer isn't connected to a server yet. Paste a pairing code first.".into())),
+        }
     }
 
     pub fn load_from(path: &Path) -> Result<Self> {

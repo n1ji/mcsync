@@ -3,8 +3,9 @@
 
 mod common;
 
-use mcsync_core::client::{MapFile, MapManifest, SyncClient};
-use mcsync_core::maps::{blob_tar, list_map_items, sha256_hex, sync_map, MapItem, MapPaths, MapSettings};
+use mcsync_core::client::{FileEntry, SyncClient, Tree};
+use mcsync_core::files::{blob_tar, read_blob_tar, sha256_hex};
+use mcsync_core::maps::{list_map_items, sync_map, MapItem, MapPaths, MapSettings};
 use reqwest::StatusCode;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -154,8 +155,8 @@ async fn err(resp: reqwest::Response) -> (StatusCode, String) {
 }
 
 fn manifest(path: &str, data: &[u8]) -> Value {
-    let mut m = MapManifest::new();
-    m.insert(path.into(), MapFile { sha256: sha256_hex(data), size: data.len() as u64, mtime: 1 });
+    let mut m = Tree::new();
+    m.insert(path.into(), FileEntry { sha256: sha256_hex(data), size: data.len() as u64, mtime: 1 });
     serde_json::to_value(m).unwrap()
 }
 
@@ -179,6 +180,11 @@ async fn map_api_checks() {
     // A blob whose name doesn't match its content is refused.
     let (s, e) = err(api.upload(M, blob_tar(&[("0".repeat(64), tile.clone())]).unwrap()).await).await;
     assert_eq!((s, e.as_str()), (StatusCode::BAD_REQUEST, "hash_mismatch"));
+
+    // One bad file: nothing of the batch is stored, and nothing is left behind.
+    let batch = blob_tar(&[(sha.clone(), tile.clone()), ("0".repeat(64), tile.clone())]).unwrap();
+    assert_eq!(err(api.upload(M, batch).await).await.1, "hash_mismatch");
+    assert_eq!(std::fs::read_dir(srv.dir.path().join("tmp")).unwrap().count(), 0);
 
     // Committing before the blob exists: missing_blobs.
     let (s, e) = err(api.commit(M, 0, &manifest("overworld/day/0,0.png", &tile)).await).await;
@@ -210,7 +216,7 @@ async fn map_api_checks() {
 
     // Fetch: known blob comes back as a tar; unknown -> 404; bad sha -> 400.
     let r = api.post(&format!("/v1/maps/{M}/fetch"), &json!({ "shas": [sha] })).await;
-    let blobs = mcsync_core::maps::read_blob_tar(&r.bytes().await.unwrap()).unwrap();
+    let blobs = read_blob_tar(&r.bytes().await.unwrap()).unwrap();
     assert_eq!(blobs[&sha], tile);
     let (s, _) = err(api.post(&format!("/v1/maps/{M}/fetch"), &json!({ "shas": ["f".repeat(64)] })).await).await;
     assert_eq!(s, StatusCode::NOT_FOUND);

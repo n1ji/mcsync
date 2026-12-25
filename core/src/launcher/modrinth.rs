@@ -1,5 +1,6 @@
 //! Modrinth App. Instance folders live in `<data>/profiles/<path>/`; metadata
-//! lives in the app's SQLite DB (`app.db`).
+//! lives in the app's SQLite DB (`<data>/app.db`). The user can move the
+//! instances to another folder in the app's settings; the DB stays.
 //!
 //! The DB is only ever opened read-only. Its schema changes often (2026
 //! builds split metadata across `instances`, `instance_content_sets`,
@@ -19,9 +20,11 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 pub const KNOWN_DATA_DIRS: &[&str] = &["ModrinthApp", "com.modrinth.theseus"];
+const DB_FILE: &str = "app.db";
 
 pub struct ModrinthApp {
     data_dir: PathBuf,
+    profiles_dir: PathBuf,
 }
 
 struct DbProfile {
@@ -32,10 +35,12 @@ struct DbProfile {
 
 impl ModrinthApp {
     pub fn open(data_dir: &Path) -> Option<Self> {
-        data_dir
-            .join("profiles")
+        // The app also writes this down if nothing was moved.
+        let moved = moved_to(data_dir).filter(|d| d.canonicalize().ok() != data_dir.canonicalize().ok());
+        let profiles_dir = moved.as_deref().unwrap_or(data_dir).join("profiles");
+        profiles_dir
             .is_dir()
-            .then(|| ModrinthApp { data_dir: data_dir.to_path_buf() })
+            .then(|| ModrinthApp { data_dir: data_dir.to_path_buf(), profiles_dir })
     }
 
     pub fn detect(override_dir: Option<&Path>) -> Option<Self> {
@@ -46,18 +51,10 @@ impl ModrinthApp {
         KNOWN_DATA_DIRS.iter().find_map(|n| Self::open(&base.join(n)))
     }
 
-    fn profiles_dir(&self) -> PathBuf {
-        self.data_dir.join("profiles")
-    }
-
-    fn db_path(&self) -> PathBuf {
-        self.data_dir.join("app.db")
-    }
-
     /// Read profile metadata keyed by profile folder name. Errors are logged
     /// and produce an empty map so folders are still listed.
     fn read_db(&self) -> HashMap<String, DbProfile> {
-        let path = self.db_path();
+        let path = self.data_dir.join(DB_FILE);
         if !path.is_file() {
             return HashMap::new();
         }
@@ -71,7 +68,7 @@ impl ModrinthApp {
     }
 
     fn build(&self, folder: &str, meta: Option<&DbProfile>) -> Instance {
-        let root = self.profiles_dir().join(folder);
+        let root = self.profiles_dir.join(folder);
         Instance {
             launcher: LauncherKind::Modrinth,
             launcher_label: "Modrinth App".into(),
@@ -96,6 +93,13 @@ fn open_read_only(path: &Path) -> Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(2))?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
     Ok(conn)
+}
+
+/// The folder from the app's settings ("App directory").
+fn moved_to(data_dir: &Path) -> Option<PathBuf> {
+    let conn = open_read_only(&data_dir.join(DB_FILE)).ok()?;
+    let dir: Option<String> = conn.query_row("SELECT custom_dir FROM settings", [], |r| r.get(0)).ok()?;
+    dir.filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
 fn table_columns(conn: &Connection, table: &str) -> Result<Vec<String>> {
@@ -194,9 +198,9 @@ impl Launcher for ModrinthApp {
 
     fn list_instances(&self) -> Result<Vec<Instance>> {
         let db = self.read_db();
-        let dir = self.profiles_dir();
+        let dir = &self.profiles_dir;
         let mut out = Vec::new();
-        for entry in std::fs::read_dir(&dir).at(&dir)?.flatten() {
+        for entry in std::fs::read_dir(dir).at(dir)?.flatten() {
             if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 continue;
             }
@@ -216,7 +220,7 @@ impl Launcher for ModrinthApp {
         if !super::is_safe_component(id) {
             return Err(Error::Invalid(format!("bad instance id {id}")));
         }
-        if !self.profiles_dir().join(id).is_dir() {
+        if !self.profiles_dir.join(id).is_dir() {
             return Err(Error::NotFound(format!("Modrinth profile '{id}'")));
         }
         let db = self.read_db();

@@ -1,5 +1,5 @@
 //! CurseForge app. Instances in `~/curseforge/minecraft/Instances/<name>/`
-//! (`~/Documents/curseforge/...` on macOS) with `minecraftinstance.json`.
+//! (`curseforge/...` in the Documents folder on macOS) with `minecraftinstance.json`.
 //!
 //! `minecraftinstance.json` carries many app-internal fields (install
 //! profile JSON, GUIDs) that the app regenerates itself, so a hand-written
@@ -66,12 +66,12 @@ impl CurseForge {
         if let Some(d) = override_dir {
             return Self::open(d);
         }
-        let home = home_dir()?;
-        let candidates = [
-            home.join("curseforge/minecraft/Instances"),
-            home.join("Documents/curseforge/minecraft/Instances"),
-        ];
-        candidates.iter().find_map(|p| Self::open(p))
+        // OneDrive likes to move Documents, so ask the system for it.
+        let documents = directories::UserDirs::new().and_then(|d| d.document_dir().map(Path::to_path_buf));
+        [home_dir(), documents]
+            .into_iter()
+            .flatten()
+            .find_map(|d| Self::open(&d.join("curseforge").join("minecraft").join("Instances")))
     }
 
     fn read_dir_instance(&self, dir: &Path) -> Result<Instance> {
@@ -226,7 +226,7 @@ impl Launcher for CurseForge {
 
         let overrides = spec.pack_dir.join(OVERRIDES_DIR);
         if overrides.is_dir() {
-            for entry in crate::pack::walk_repo_dir(&overrides) {
+            for entry in crate::pack::walk_pack_dir(&overrides) {
                 let rel = entry.path().strip_prefix(spec.pack_dir).expect("under pack dir");
                 zip.start_file(rel.to_string_lossy().replace('\\', "/"), opts)?;
                 zip.write_all(&std::fs::read(entry.path()).at(entry.path())?).at(&out)?;

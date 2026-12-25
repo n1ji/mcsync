@@ -6,7 +6,7 @@ pub mod curseforge;
 pub mod modrinth;
 pub mod prism;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::manifest::{CurseForgeRef, Loader, Manifest};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -125,6 +125,15 @@ pub fn detect(overrides: &LauncherOverrides) -> Vec<Box<dyn Launcher>> {
     out
 }
 
+/// Find an instance by its [`crate::state::instance_key`].
+pub fn find_instance(overrides: &LauncherOverrides, key: &str) -> Result<Instance> {
+    detect(overrides)
+        .iter()
+        .flat_map(|l| l.list_instances().unwrap_or_default())
+        .find(|i| crate::state::instance_key(i) == key)
+        .ok_or_else(|| Error::NotFound("this instance. Was it renamed or deleted in the launcher?".into()))
+}
+
 /// True if `name` is a single plain folder name that stays inside whatever
 /// directory it is joined onto: no separators, no drive prefix (`C:x`
 /// joins to `C:x` on Windows), no `.`/`..`, no NUL, no Windows device names.
@@ -204,10 +213,43 @@ pub(crate) fn parse_ini(text: &str) -> BTreeMap<String, String> {
     out
 }
 
+/// Read a value the way Qt wrote it: `\` before special characters, and
+/// quotes around the whole value if it needs them.
 fn unquote(v: &str) -> String {
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        v[1..v.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\")
-    } else {
-        v.to_string()
+    let v = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v);
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        out.push(match c {
+            '\\' => match chars.next() {
+                Some('n') => '\n',
+                Some('t') => '\t',
+                Some(c) => c,
+                None => break,
+            },
+            c => c,
+        });
+    }
+    out
+}
+
+/// The opposite of [`unquote`]. Without quotes, Qt takes `a, b` for a list.
+pub(crate) fn quote(v: &str) -> String {
+    format!("\"{}\"", v.replace(['\r', '\n'], " ").replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_values_survive_a_round_trip() {
+        for name in ["Plain", "One, two; three=3", r#"The "best" C:\pack"#, " spaces ", "Äöü 🎮"] {
+            let ini = parse_ini(&format!("[General]\nname={}\n", quote(name)));
+            assert_eq!(ini["name"], name);
+        }
+        // Prism only adds the quotes when a value needs them.
+        let ini = parse_ini("a=[\\\"D:/x\\\"]\nb=D:\\\\x\nc=\"\nd=\\");
+        assert_eq!((&*ini["a"], &*ini["b"], &*ini["c"], &*ini["d"]), ("[\"D:/x\"]", "D:\\x", "\"", ""));
     }
 }

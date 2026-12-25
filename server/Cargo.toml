@@ -34,3 +34,5 @@ tokio-util = { version = "0.7", features = ["io"] }
 reqwest.workspace = true
 tempfile.workspace = true
 mcsync-core = { path = "../core" }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+git2 = { version = "0.22", features = ["vendored-libgit2"] }

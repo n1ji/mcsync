@@ -1,20 +1,21 @@
-//! mcsync world server.
+//! mcsync server.
 //!
 //! Stores world snapshots (`tar.zst`) with a version counter, keeps the last
 //! N per world, and arbitrates a per-world lock so only one device plays a
-//! world at a time. Map data (JourneyMap / Xaero) is stored separately as
-//! content-addressed files with a versioned manifest and no lock. Every
-//! `/v1` route needs a per-device bearer token.
+//! world at a time. Packs (mod list, configs) and map data (JourneyMap /
+//! Xaero) are stored as content-addressed files with a versioned manifest
+//! and no lock. Every `/v1` route needs a per-device bearer token, except
+//! `/v1/pair`, which swaps a single-use pairing code for one.
 //!
 //! Designed to sit behind a Cloudflare Tunnel: no LAN trust, strict request
 //! size limits, strict world id validation.
 
 mod auth;
 mod db;
-mod maps;
+mod filesets;
 mod routes;
 
-pub use auth::{generate_token, hash_token};
+pub use auth::{generate_pairing_code, generate_token, hash_pairing_code, hash_token, valid_device_name};
 pub use db::Db;
 
 use std::path::PathBuf;
@@ -50,16 +51,45 @@ pub struct AppState {
     pub cfg: Config,
     pub db: Db,
     pub limiter: auth::FailureLimiter,
-    /// Serialises map commits with blob garbage collection.
-    pub maps_gate: std::sync::Mutex<()>,
+    /// Serialises map and pack commits with blob garbage collection.
+    pub sets_gate: std::sync::Mutex<()>,
+}
+
+/// Write a received file out completely. Done before anything refers to it, so
+/// a power cut can't leave the database pointing to a damaged file.
+fn sync_to_disk(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::options().write(true).open(path)?.sync_all()
+}
+
+/// Unfinished world uploads are kept for a day, so they can go on.
+const KEEP_UPLOADS: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Delete what is left of uploads nobody finished.
+fn drop_old_uploads(data_dir: &std::path::Path) {
+    let files = |dir: &std::path::Path| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+    for world in files(&data_dir.join("uploads")) {
+        for part in files(&world) {
+            let modified = std::fs::metadata(&part).and_then(|m| m.modified());
+            if modified.is_ok_and(|t| t.elapsed().is_ok_and(|age| age > KEEP_UPLOADS)) {
+                let _ = std::fs::remove_file(&part);
+            }
+        }
+        let _ = std::fs::remove_dir(&world); // only works if it is empty
+    }
 }
 
 pub fn app(cfg: Config) -> anyhow::Result<axum::Router> {
-    std::fs::create_dir_all(cfg.data_dir.join("snapshots"))?;
-    std::fs::create_dir_all(cfg.data_dir.join("tmp"))?;
-    std::fs::create_dir_all(cfg.data_dir.join("maps"))?;
+    // Nothing in here survives a restart.
+    let tmp = cfg.data_dir.join("tmp");
+    if tmp.exists() {
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    for dir in ["snapshots", "tmp", "uploads", "maps", "packs"] {
+        std::fs::create_dir_all(cfg.data_dir.join(dir))?;
+    }
+    drop_old_uploads(&cfg.data_dir);
     let db = Db::open(&cfg.data_dir.join("mcsync.db"))?;
-    let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default(), maps_gate: Default::default() });
+    let state = Arc::new(AppState { cfg, db, limiter: auth::FailureLimiter::default(), sets_gate: Default::default() });
     Ok(routes::router(state))
 }
 
