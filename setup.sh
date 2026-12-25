@@ -27,9 +27,10 @@ docker compose version >/dev/null 2>&1 ||
 docker info >/dev/null 2>&1 ||
   fail "Docker isn't running, or you're not allowed to use it. Start Docker, or try: sudo ./setup.sh"
 
-if [ ! -f .env ]; then
+# An .env from before setup.sh existed only has the token.
+if ! grep -qs '^MCSYNC_PUBLIC_URL=' .env; then
   url=${MCSYNC_PUBLIC_URL:-}
-  token=${CF_TUNNEL_TOKEN:-}
+  token=${CF_TUNNEL_TOKEN:-$(sed -n 's/^CF_TUNNEL_TOKEN=//p' .env 2>/dev/null | tr -d "\"'")}
   if [ -t 0 ]; then
     cat <<'TEXT'
 
@@ -38,7 +39,7 @@ Just press Enter to try mcsync on this machine only.
 TEXT
     printf 'Address: '
     read -r url
-    if [ -n "$url" ]; then
+    if [ -n "$url" ] && [ -z "$token" ]; then
       cat <<'TEXT'
 
 Paste the command that Cloudflare shows for your tunnel, or just its token.
@@ -73,12 +74,14 @@ TEXT
 
   umask 077
   {
+    grep -Ev '^(CF_TUNNEL_TOKEN|MCSYNC_TRUST_CF_HEADER)=' .env 2>/dev/null || true
     echo "# Written by setup.sh. To change something, edit this file and run setup.sh again."
     echo "MCSYNC_PUBLIC_URL=$url"
     echo "# With a tunnel token, the server is only reachable through Cloudflare."
     echo "CF_TUNNEL_TOKEN=$token"
     echo "MCSYNC_TRUST_CF_HEADER=$([ -n "$token" ] && echo true || echo false)"
-  } >.env
+  } >.env.new
+  mv .env.new .env
 fi
 
 url=$(sed -n 's/^MCSYNC_PUBLIC_URL=//p' .env)
