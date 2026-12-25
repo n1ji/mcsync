@@ -181,6 +181,11 @@ async fn map_api_checks() {
     let (s, e) = err(api.upload(M, blob_tar(&[("0".repeat(64), tile.clone())]).unwrap()).await).await;
     assert_eq!((s, e.as_str()), (StatusCode::BAD_REQUEST, "hash_mismatch"));
 
+    // One bad file: nothing of the batch is stored, and nothing is left behind.
+    let batch = blob_tar(&[(sha.clone(), tile.clone()), ("0".repeat(64), tile.clone())]).unwrap();
+    assert_eq!(err(api.upload(M, batch).await).await.1, "hash_mismatch");
+    assert_eq!(std::fs::read_dir(srv.dir.path().join("tmp")).unwrap().count(), 0);
+
     // Committing before the blob exists: missing_blobs.
     let (s, e) = err(api.commit(M, 0, &manifest("overworld/day/0,0.png", &tile)).await).await;
     assert_eq!((s, e.as_str()), (StatusCode::CONFLICT, "missing_blobs"));

@@ -80,7 +80,7 @@ impl PackRepo {
         }
         if let Some(url) = url {
             match repo.find_remote("origin") {
-                Ok(r) if r.url() == Some(url) => {}
+                Ok(r) if r.url().ok() == Some(url) => {}
                 Ok(_) => repo.remote_set_url("origin", url)?,
                 Err(_) => {
                     repo.remote("origin", url)?;
@@ -273,7 +273,7 @@ fn same_files(a: &Path, b: &Path) -> Result<bool> {
 
 fn init_repo(path: &Path) -> Result<Repository> {
     let mut opts = git2::RepositoryInitOptions::new();
-    opts.initial_head(BRANCH);
+    opts.initial_head(BRANCH)?;
     let repo = Repository::init_opts(path, &opts)?;
     std::fs::write(
         path.join(".gitignore"),

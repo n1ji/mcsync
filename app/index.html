@@ -78,7 +78,7 @@
           <label>Xaero's World Map <textarea name="xaero_worldmap_roots" rows="2" spellcheck="false"></textarea></label>
 
           <h3>Git backup of mods and settings</h3>
-          <p class="hint">Optional. After each sync, mcsync also commits the pack to this repo. Nothing is read back from it.</p>
+          <p class="hint">Optional. After each sync, mcsync also commits the pack to this repo, and never reads anything back. Use a private repo: mod settings can contain passwords.</p>
           <label>Repo address <input name="git_repo_url" type="text" spellcheck="false" placeholder="git@github.com:you/mc-packs.git" /></label>
           <label>Token, for https:// addresses <span class="set-state" data-secret="git-token"></span>
             <input name="git-token" type="password" autocomplete="off" /></label>

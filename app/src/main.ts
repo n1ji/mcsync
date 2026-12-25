@@ -803,17 +803,15 @@ async function openSettings() {
 
   if ((await openDialog("#dlg-settings")) !== "save") return;
   const saved = await act("Saving", async () => {
-    // Read again: connecting to another server in this dialog changed it.
-    const now = (await invoke<SettingsView>("get_settings")).settings;
     const next: Settings = {
-      ...now,
+      ...old,
       git_repo_url: orNull("git_repo_url"),
       repo_dir: field("repo_dir").value.trim() || old.repo_dir,
       export_dir: field("export_dir").value.trim() || old.export_dir,
       launchers: { prism: lines("prism_dirs"), modrinth: orNull("modrinth_dir"), curseforge: orNull("curseforge_dir") },
       auto_mode: check("auto_mode").checked,
       maps: {
-        ...now.maps,
+        ...old.maps,
         enabled: check("maps_enabled").checked,
         journeymap_roots: lines("journeymap_roots"),
         xaero_minimap_roots: lines("xaero_minimap_roots"),

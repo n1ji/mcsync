@@ -5,7 +5,6 @@
 //! no filesystem/opener permissions; `reveal_path` only accepts paths under
 //! the export dir and mcsync's own backup folders.
 
-use mcsync_core::client::SyncClient;
 use mcsync_core::config::{data_dir, Secret, Settings};
 use mcsync_core::launcher;
 use mcsync_core::maps::MapReport;
@@ -256,11 +255,9 @@ async fn get_settings() -> CmdResult<SettingsView> {
 
 #[tauri::command]
 async fn save_settings(new: Settings) -> CmdResult<()> {
-    if let Some(url) = &new.server_url {
-        // Validates the scheme (https, or http on localhost).
-        SyncClient::new(url, "").map_err(err)?;
-    }
-    new.save().map_err(err)
+    // Only pairing changes the server, because the login belongs to it.
+    let server_url = Settings::load().map_err(err)?.server_url;
+    Settings { server_url, ..new }.save().map_err(err)
 }
 
 #[tauri::command]

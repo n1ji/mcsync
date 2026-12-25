@@ -290,6 +290,7 @@ fn verify_upload(path: &std::path::Path, sha256: &str) -> ApiResult<u64> {
     if head != ZSTD_MAGIC {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "not_zstd"));
     }
+    crate::sync_to_disk(path).map_err(ApiError::internal)?;
     Ok(size)
 }
 
@@ -422,6 +423,7 @@ async fn receive(body: Body, path: &std::path::Path, max: u64) -> ApiResult<(u64
     if head != ZSTD_MAGIC {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "not_zstd"));
     }
+    file.sync_all().await.map_err(ApiError::internal)?;
     Ok((size, hex::encode(hasher.finalize())))
 }
 

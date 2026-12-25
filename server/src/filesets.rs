@@ -164,6 +164,18 @@ async fn missing<K: Kind>(
     Ok(Json(json!({ "missing": missing })))
 }
 
+/// Files of a batch in `tmp/`, each with its place in the store. Those that
+/// were not moved there are deleted.
+struct Batch(Vec<(PathBuf, PathBuf)>);
+
+impl Drop for Batch {
+    fn drop(&mut self) {
+        for (tmp, _) in &self.0 {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
 async fn upload<K: Kind>(
     State(s): State<Arc<AppState>>,
     _d: Device,
@@ -176,6 +188,7 @@ async fn upload<K: Kind>(
         std::fs::create_dir_all(&dir)?;
         let mut ar = tar::Archive::new(&body[..]);
         let mut n = 0usize;
+        let mut new = Batch(Vec::new());
         let Ok(entries) = ar.entries() else { return Ok(Err("bad_tar")) };
         for entry in entries {
             let Ok(mut entry) = entry else { return Ok(Err("bad_tar")) };
@@ -205,8 +218,15 @@ async fn upload<K: Kind>(
                 continue;
             }
             let tmp = s.cfg.data_dir.join("tmp").join(format!("{}.blob", crate::generate_token()));
+            new.0.push((tmp.clone(), dst));
             std::fs::write(&tmp, &data)?;
-            std::fs::rename(&tmp, &dst)?;
+        }
+        // Much faster than writing out each file before the next one.
+        for (tmp, _) in &new.0 {
+            crate::sync_to_disk(tmp)?;
+        }
+        for (tmp, dst) in &new.0 {
+            std::fs::rename(tmp, dst)?;
         }
         Ok(Ok(n))
     })

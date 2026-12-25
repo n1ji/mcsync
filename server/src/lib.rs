@@ -55,6 +55,12 @@ pub struct AppState {
     pub sets_gate: std::sync::Mutex<()>,
 }
 
+/// Write a received file out completely. Done before anything refers to it, so
+/// a power cut can't leave the database pointing to a damaged file.
+fn sync_to_disk(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::File::options().write(true).open(path)?.sync_all()
+}
+
 /// Unfinished world uploads are kept for a day, so they can go on.
 const KEEP_UPLOADS: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
