@@ -15,5 +15,7 @@ ENV MCSYNC_DATA=/data \
 VOLUME ["/data"]
 EXPOSE 8080
 USER nonroot
+# The server finishes running requests when it gets this.
+STOPSIGNAL SIGINT
 ENTRYPOINT ["/usr/local/bin/mcsync-server"]
 CMD ["serve"]

@@ -12,6 +12,14 @@ fail() {
   exit 1
 }
 
+# The token in the command that Cloudflare shows. All of them start with eyJ.
+find_token() (
+  set -f
+  for word in $1; do
+    case $word in eyJ*) printf %s "$word" && return ;; esac
+  done
+)
+
 command -v docker >/dev/null 2>&1 ||
   fail "Docker is missing. Install it (https://docs.docker.com/engine/install/), then run ./setup.sh again."
 docker compose version >/dev/null 2>&1 ||
@@ -33,11 +41,12 @@ TEXT
     if [ -n "$url" ]; then
       cat <<'TEXT'
 
-Paste the token of your Cloudflare Tunnel, or the whole install command from
-the Cloudflare dashboard. It stays hidden while you paste.
+Paste the command that Cloudflare shows for your tunnel, or just its token.
+It stays hidden while you paste. You find it in the Cloudflare dashboard:
+Networking > Tunnels > Create Tunnel.
 Just press Enter if something else already forwards the address to port 8080.
 TEXT
-      printf 'Token: '
+      printf 'Command: '
       trap 'stty echo' EXIT
       stty -echo
       read -r token
@@ -55,10 +64,12 @@ TEXT
     *://*) fail "The address has to start with https:// so nobody can read along. Run ./setup.sh again." ;;
     *) url=https://$url ;;
   esac
-  token=${token##* } # the token is the last word of the install command
-  case $token in
-    *[!A-Za-z0-9+/=_-]*) fail "That doesn't look like a tunnel token. Run ./setup.sh again." ;;
-  esac
+  if [ -n "$token" ]; then
+    token=$(find_token "$token")
+    case $token in
+      '' | *[!A-Za-z0-9+/=_-]*) fail "There is no tunnel token in that. It starts with eyJ. Run ./setup.sh again." ;;
+    esac
+  fi
 
   umask 077
   {
@@ -88,8 +99,8 @@ if command -v curl >/dev/null 2>&1; then
     tries=$((tries + 1))
     if [ "$tries" -ge 10 ]; then
       printf '\n%s does not answer yet.\n' "$url"
-      printf 'With a Cloudflare Tunnel: add a public hostname for this address in the dashboard,\n'
-      printf 'and point it to http://mcsync:8080. Then connect your computers.\n'
+      printf 'With a Cloudflare Tunnel: open it in the dashboard, select Add route > Published\n'
+      printf 'application, and enter this address and http://mcsync:8080 as the service URL.\n'
       break
     fi
     sleep 2

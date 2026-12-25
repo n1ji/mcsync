@@ -39,7 +39,8 @@ services:
 
   # Started by setup.sh if .env has a CF_TUNNEL_TOKEN. By hand:
   #   docker compose --profile tunnel up -d --build
-  # The tunnel's public hostname has to point to http://mcsync:8080.
+  # In the Cloudflare dashboard, the tunnel needs a route of the type
+  # "Published application" with the service URL http://mcsync:8080.
   cloudflared:
     profiles: ["tunnel"]
     image: cloudflare/cloudflared:2026.10.6
