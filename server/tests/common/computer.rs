@@ -5,7 +5,7 @@
 //! token.
 
 use super::{ModHost, TestServer};
-use mcsync_core::client::SyncClient;
+use mcsync_core::client::{Store, SyncClient, Tree};
 use mcsync_core::config::Settings;
 use mcsync_core::launcher::prism::PrismLauncher;
 use mcsync_core::launcher::{Instance, Launcher};
@@ -80,6 +80,24 @@ impl Computer {
             Outcome::NeedsChoice(c) => c,
             Outcome::Synced(r) => panic!("expected a question: {r:?}"),
         }
+    }
+
+    /// The pack's files on the server.
+    pub async fn on_server(&self) -> Tree {
+        self.client.tree(Store::Packs, &self.slug).await.unwrap().unwrap().files
+    }
+
+    /// Change the pack on the server without mcsync's rules.
+    pub async fn tamper(&self, change: impl FnOnce(&mut Tree)) {
+        let mut pack = self.client.tree(Store::Packs, &self.slug).await.unwrap().unwrap();
+        change(&mut pack.files);
+        self.client.commit(Store::Packs, &self.slug, pack.revision, &pack.files).await.unwrap();
+    }
+
+    /// Make the pack look like version 0.1.1 wrote it, which did not store
+    /// mods without a download.
+    pub async fn drop_own_files(&self) {
+        self.tamper(|files| files.retain(|path, _| !path.starts_with("files/"))).await;
     }
 
     pub async fn get(&self) -> (Instance, Report) {

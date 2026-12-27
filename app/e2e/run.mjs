@@ -112,7 +112,9 @@ try {
   write(Buffer.from(await (await fetch(mod.url)).arrayBuffer()), "pc", "Valhelsia 6", "mods", mod.filename);
 
   makeInstance("mac", "Mac Only", ["mac-1.jar"]);
-  makeInstance("mac", "Skyblock", ["shared-1.jar", "server-map-3.jar"]);
+  makeInstance("mac", "Skyblock", ["shared-1.jar"]);
+  const tooLarge = Buffer.alloc(65 * 1024 * 1024, "not a real mod either");
+  write(tooLarge, "mac", "Skyblock", "mods", "server-map-3.jar");
   makeInstance("pc", "Skyblock", ["shared-1.jar", "my-minimap-1.jar"]);
   makeInstance("mac", "Versions");
   makeInstance("pc", "Versions", [], "1.20.1");
@@ -195,6 +197,7 @@ try {
   await ui.click("Get", "#list");
   await ui.click("Prism Launcher", "#dlg-target");
   await ui.until("the new instance", `document.querySelector("#main h1")?.textContent === "Mac Only"`);
+  check("a mod that only your server has", read("pc", "Mac Only", "mods", "mac-1.jar"), "not a real mod: mac-1.jar");
 
   step("different mods");
   await ui.click("Skyblock", "#list");
@@ -207,7 +210,7 @@ try {
   await shot("missing-mod");
   check("mods on the pc", mods("pc", "Skyblock"), "shared-1.jar");
   check("backup", existsSync(game("pc", "Skyblock", ".mcsync-backup")), true);
-  write("not a real mod: server-map-3.jar", "pc", "Skyblock", "mods", "server-map-3.jar");
+  write(tooLarge, "pc", "Skyblock", "mods", "server-map-3.jar");
   await ui.click("Check again", "#main");
   await ui.click("Keep this computer's copy", "#main");
   await ui.shows("Ready. Now start");

@@ -113,17 +113,10 @@ impl Resolver {
         // Never buffer more than the manifest says the file is.
         let cap = if file.file_size == 0 { MAX_UNSIZED_DOWNLOAD } else { file.file_size };
         let bytes = read_limited(resp, cap).await?;
-        if file.file_size != 0 && bytes.len() as u64 != file.file_size {
-            return Err(Error::Invalid(format!("{}: size mismatch from {url}", file.path)));
+        match mismatch(file, &bytes) {
+            Some(what) => Err(Error::Invalid(format!("{}: {what} mismatch from {url}", file.path))),
+            None => Ok(bytes),
         }
-        let sha1 = hex::encode(sha1::Sha1::digest(&bytes));
-        let sha512 = hex::encode(sha2::Sha512::digest(&bytes));
-        if (!file.hashes.sha1.is_empty() && sha1 != file.hashes.sha1)
-            || (!file.hashes.sha512.is_empty() && sha512 != file.hashes.sha512)
-        {
-            return Err(Error::Invalid(format!("{}: hash mismatch from {url}", file.path)));
-        }
-        Ok(bytes)
     }
 
     /// Resolve every file. Unresolvable files come back with `manual = true`.
@@ -235,6 +228,18 @@ impl Resolver {
             .map(|m| (m.file.file_fingerprint, m.file))
             .collect())
     }
+}
+
+/// What is wrong with the content of a file, going by its entry in the pack.
+pub fn mismatch(file: &PackFile, bytes: &[u8]) -> Option<&'static str> {
+    if file.file_size != 0 && bytes.len() as u64 != file.file_size {
+        return Some("size");
+    }
+    let sha1 = hex::encode(sha1::Sha1::digest(bytes));
+    let sha512 = hex::encode(sha2::Sha512::digest(bytes));
+    let wrong = (!file.hashes.sha1.is_empty() && sha1 != file.hashes.sha1)
+        || (!file.hashes.sha512.is_empty() && sha512 != file.hashes.sha512);
+    wrong.then_some("hash")
 }
 
 /// Upper bound for JSON API responses.

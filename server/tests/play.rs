@@ -110,6 +110,7 @@ async fn questions_about_mods_hold_no_locks() {
     let a = pc.make_instance(&["sodium-1.jar", "private.jar"]);
     put(&a, LEVEL, "from the pc");
     play(&pc, &on_pc, &a, || {}).await;
+    pc.drop_own_files().await;
 
     let b = mac.make_instance(&["iris-1.jar"]);
     put(&b, LEVEL, "another world with the same name");
@@ -123,7 +124,7 @@ async fn questions_about_mods_hold_no_locks() {
     assert_eq!((c.only_here.len(), c.only_server.len()), (1, 2));
     assert!(unlocked().await);
 
-    // "Use the server's": one file has no download, so that's the next question.
+    // "Use the server's": nobody has one of the files, so that's the next question.
     on_mac.answer(&key, Answer::Server).unwrap();
     let v = wait(&on_mac, &b, &[Phase::NeedsAnswer]).await;
     assert_eq!(v.question, Some(Question::Missing { files: vec!["mods/private.jar".into()] }));
