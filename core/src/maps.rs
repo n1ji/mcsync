@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Map mod data (JourneyMap first, Xaero's minimap/world map too), synced per
 //! world or server and independently of world snapshots, so maps also sync
 //! for multiplayer servers that have no local save.

@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Device tokens, pairing codes and the auth extractor.
 //!
 //! Tokens are 256-bit random values shown once at issue time. Only their

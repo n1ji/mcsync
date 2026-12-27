@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Optional backup of packs to a git repo, via libgit2. The sync server is
 //! the source; nothing is ever read back from the repo, so two computers
 //! that back up at the same time can't get into a merge conflict.

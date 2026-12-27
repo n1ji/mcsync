@@ -8,7 +8,7 @@ I have a Windows gaming PC and a Mac, and I wanted to stop playing on one and ju
 
 It works with Prism Launcher, PineconeMC, the Modrinth App and CurseForge, on Windows and Mac. A pack can also move from one launcher to another, so you can use PineconeMC on the PC and the Modrinth App on the Mac.
 
-By n1ji, MIT licensed.
+By n1ji, open source under the [GPL-3.0](#license).
 
 ## Setup
 
@@ -168,7 +168,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd app && npm ci && npx tauri dev
 ```
 
-On Windows, this clicks through the real app with a real server and a pretend Minecraft:
+On Windows, this clicks through the real app with a real server and a pretend Minecraft. It uses its own launcher folders and never sees your real ones:
 
 ```sh
 cd app && npx tauri build && cd ..
@@ -203,3 +203,7 @@ Everything under `/v1` except pairing needs `Authorization: Bearer <device token
 | POST | `/v1/packs/{id}/missing`, `/fetch`, `/blobs` | Ask for, download or upload files by hash |
 | PUT | `/v1/packs/{id}/manifest?base_revision=N` | New revision (409 if N is not the newest) |
 | | `/v1/maps/...` | The same for maps |
+
+## License
+
+mcsync is open source under the GNU General Public License, version 3 or any later version ([LICENSE](LICENSE)). You can use it, change it and share it, but if you share your own version, the license wants two things from you. You have to mention where you took the code from, so the little "mcsync by n1ji" with the link to this repo stays in the code and in the app (the details are in [NOTICE.md](NOTICE.md)). And your version has to be open source under the same license, so everybody else can use your changes too.

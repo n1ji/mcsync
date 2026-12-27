@@ -1,9 +1,8 @@
 {
   "name": "mcsync-app",
   "private": true,
-  "version": "0.1.0",
   "author": "n1ji",
-  "license": "MIT",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",

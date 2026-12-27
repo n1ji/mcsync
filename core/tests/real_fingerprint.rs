@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Checks the CurseForge fingerprint against a real jar whose fingerprint
 //! the CurseForge app recorded. Run with:
 //! `MCSYNC_CF_JAR=path/to/mod.jar MCSYNC_CF_FINGERPRINT=123 cargo test -- --ignored`

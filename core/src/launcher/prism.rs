@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Prism Launcher format, shared by PineconeMC (formerly ElyPrismLauncher).
 //!
 //! `<data>/instances/<folder>/instance.cfg` + `mmc-pack.json`, game files in
@@ -99,7 +102,8 @@ impl PrismLauncher {
             }
         }
         let mut seen = Vec::new();
-        dirs.into_iter()
+        let mut found: Vec<Self> = dirs
+            .into_iter()
             .filter(|d| d.is_dir())
             .filter_map(|d| {
                 let canon = d.canonicalize().unwrap_or(d.clone());
@@ -109,7 +113,15 @@ impl PrismLauncher {
                 seen.push(canon);
                 PrismLauncher::open(&d)
             })
-            .collect()
+            .collect();
+        // The app tells launchers apart by their label.
+        let labels: Vec<String> = found.iter().map(|l| l.label.clone()).collect();
+        for l in &mut found {
+            if labels.iter().filter(|label| **label == l.label).count() > 1 {
+                l.label = format!("{} ({})", l.label, l.data_dir.display());
+            }
+        }
+        found
     }
 
     fn read_dir_instance(&self, dir: &Path) -> Result<Instance> {

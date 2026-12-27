@@ -1,6 +1,6 @@
 # Security report: mcsync
 
-- **Date:** 2026-12-25
+- **Date:** 2026-12-25, updated 2026-12-27 for version 0.1.1
 - **Version / commit:** 0.1.0, branch `feat/easier-setup`, before the first release (the commit with this report, which also has the fixes below)
 - **Verdict:** **SHIP** (policy: block on Medium and above)
 
@@ -9,12 +9,14 @@ This check covers everything that changed since `main`: packs moved from git to 
 
 There are no findings of Medium or above. Four Low points were fixed on the way.
 
+**Update for 0.1.1:** the automatic checks were repeated, and everything that changed after the first check was reviewed: where the launchers keep their instances, the Quit item on the Mac, the new license, and a button that opens this repo in the browser (the address is fixed in the app). There is one new Low point (`zbus`), and the verdict stays the same.
+
 | Severity | Found | Open after fixes |
 |---|---|---|
 | Critical | 0 | 0 |
 | High | 0 | 0 |
 | Medium | 0 | 0 |
-| Low / Info | 9 | 5 |
+| Low / Info | 10 | 6 |
 
 ## Findings (Medium and above first)
 None.
@@ -30,7 +32,8 @@ Open:
 - Every connected computer can add mods for all the others, and mods are programs. This is how the app works, so a pairing code or a device token has to be treated like a password. The README says so. `mcsync-server revoke` disconnects a computer.
 - The apps are not signed by Microsoft or Apple, so nobody vouches for a download except this repo. Releases include `SHA256SUMS.txt`.
 - `glib` 0.18 (RUSTSEC-2024-0429, GHSA-wrw7-89jp-8q8g): only in Tauri's Linux version, which is not built or released.
-- Unmaintained: `chrono` (RUSTSEC-2026-0543), `proc-macro-error` (build time), `zbus_names`, `zvariant`, `zvariant_derive` (Linux keychain). No known vulnerabilities. Watch upstream.
+- `zbus` 5 (RUSTSEC-2026-0724, GHSA-pw6x-mf6v-82h4, published 2026-12-26, rated Medium): other programs on the same computer can cut a program off from D-Bus. Low here, because D-Bus only exists in Tauri's Linux version, which is not built or released. The programs for Windows and Mac and the server don't contain it (`cargo tree --target`). The fix needs `zbus` 6.9, and Tauri 2 doesn't use that yet.
+- Unmaintained: `chrono` (RUSTSEC-2026-0543), `proc-macro-error` (build time), `zbus_names`, `zvariant`, `zvariant_derive` (only with `zbus`). No known vulnerabilities. Watch upstream.
 - Docker base images are pinned to a version, not to a digest.
 
 The secret scanner reports three places in `app/index.html` (two of them in the history). They are names of form fields, not secrets.
@@ -42,11 +45,11 @@ The secret scanner reports three places in `app/index.html` (two of them in the 
 ## Coverage
 | Check | Tool / source | Ran? | Notes |
 |---|---|---|---|
-| Rust dependencies | cargo audit 0.23.0 | yes | 1691 advisories, updated 2026-12-24: 0 vulnerabilities, 6 warnings (listed above) |
+| Rust dependencies | cargo audit 0.23.0 | yes | 1695 advisories, updated 2026-12-27: 1 vulnerability (`zbus`), 6 warnings (all listed above) |
 | Python dependencies | pip-audit | n.a. | no Python |
 | Node dependencies | npm audit --package-lock-only | yes | 0 vulnerabilities |
 | Secrets (working tree + history) | scan_secrets.py --history | yes | 3 hits, all names of form fields |
-| Changes since `main` (`184f393`) | git diff + manual | yes | There is no release yet, so `main` is the base. 41 files reviewed, without tests. 12 candidates checked: file paths, pack ids, world names and map folders from the server; download addresses in a pack; upload paths on the server; guessing or reusing a pairing code; SQL built from table names; `save_settings`; opening folders from the window; inputs of the setup script; inputs of the GitHub workflow. 11 are blocked by checks in the code. `save_settings` needs a script in the window first, so it is listed as Low (and fixed) |
+| Changes since `main` (`184f393`) | git diff + manual | yes | There was no release yet, so `main` was the base. 41 files reviewed, without tests. 12 candidates checked: file paths, pack ids, world names and map folders from the server; download addresses in a pack; upload paths on the server; guessing or reusing a pairing code; SQL built from table names; `save_settings`; opening folders from the window; inputs of the setup script; inputs of the GitHub workflow. 11 are blocked by checks in the code. `save_settings` needs a script in the window first, so it is listed as Low (and fixed) |
 | Own code review | manual | yes | every server route, every place that writes, moves or deletes files, archive and download checks, logins and pairing. No subprocesses, no `unsafe`, no `innerHTML` or `eval` |
 | Docker / config | manual | yes | distroless image without root, port only on 127.0.0.1, `read_only`, `cap_drop: ALL`, `no-new-privileges`. `setup.sh` checks its input and writes `.env` readable only for its owner |
 | Web app | manual | yes | JSON API, login on every `/v1` route except pairing, size limits on every route, `nosniff`, `no-store` |
@@ -56,7 +59,7 @@ The secret scanner reports three places in `app/index.html` (two of them in the 
 ## Not checked
 - A server behind a real Cloudflare Tunnel. The tests use a stand-in with the same limits.
 - Real launchers and real JourneyMap or Xaero folders. Unknown formats are never merged, and replaced files are backed up.
-- The Mac app was only installed and started by GitHub, not used by a person.
+- The Mac app was only tested by a script on GitHub's machines, not used by a person.
 
 ## Earlier check
 The check on 2026-12-16 found 2 High and 4 Medium, all of them outdated dependencies, and all were fixed before anything was released. Two details in that report were wrong: it was made with cargo audit 0.23.0 (not 0.22), and 19 files had changed (not 14).

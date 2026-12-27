@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! World snapshots: a world folder <-> `tar.zst` archive.
 //!
 //! Unpacking never writes outside the target and never replaces a world in

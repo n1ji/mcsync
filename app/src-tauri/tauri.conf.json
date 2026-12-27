@@ -28,7 +28,7 @@
     "active": true,
     "targets": ["nsis", "app", "dmg"],
     "publisher": "n1ji",
-    "copyright": "n1ji",
+    "copyright": "© 2026 n1ji",
     "category": "Utility",
     "shortDescription": "Sync Minecraft mods, worlds and maps between computers",
     "macOS": {

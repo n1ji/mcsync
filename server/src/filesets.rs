@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Versioned file sets: map data (JourneyMap / Xaero) under `/v1/maps` and
 //! packs (mod list, configs) under `/v1/packs`. Both are content-addressed
 //! blobs per item plus a versioned manifest. There is no lock: clients merge

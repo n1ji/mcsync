@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! What the app shows about an instance before anything is pressed.
 
 use crate::client::{Store, SyncClient, WorldInfo};

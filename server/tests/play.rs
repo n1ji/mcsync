@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! The Play button on two computers: mods, worlds and maps before the game,
 //! and back to the server after it.
 

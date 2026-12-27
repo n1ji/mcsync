@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! mcsync core: launcher adapters, pack manifests, mod resolution, and pack,
 //! world and map (JourneyMap/Xaero) sync against the mcsync server, with an
 //! optional git backup of the packs.

@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Play sessions. Before the game: mods, worlds and maps are brought up to
 //! date and the worlds are locked. After the game has closed: everything
 //! goes back to the server and the locks are released.

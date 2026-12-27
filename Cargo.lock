@@ -2426,7 +2426,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "mcsync-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mcsync-core",
  "serde",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "mcsync-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -2454,7 +2454,7 @@ dependencies = [
 
 [[package]]
 name = "mcsync-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "directories",
  "futures-util",
@@ -2483,7 +2483,7 @@ dependencies = [
 
 [[package]]
 name = "mcsync-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",

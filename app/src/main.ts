@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -115,6 +118,7 @@ interface Settings {
 
 interface SettingsView {
   settings: Settings;
+  version: string;
   curseforge_key_set: boolean;
   git_token_set: boolean;
 }
@@ -782,6 +786,7 @@ async function openSettings() {
     (e) => showServer(sentence(e)),
   );
 
+  $("#app-version").textContent = v.version;
   field("pair_code").value = "";
   check("auto_mode").checked = old.auto_mode;
   field("prism_dirs").value = old.launchers.prism.join("\n");
@@ -847,6 +852,7 @@ window.addEventListener("DOMContentLoaded", async () => {
   $("#pair-form").addEventListener("submit", submitPairing);
   $("#btn-settings").addEventListener("click", openSettings);
   $("#btn-pair-again").addEventListener("click", pairAgain);
+  $("#btn-project").addEventListener("click", () => act("Opening", () => invoke("open_project_page")));
   $("#filter").addEventListener("input", renderList);
   await listen<Session[]>("sessions-changed", (e) => showSessions(e.payload));
   await listen<string>("progress", (e) => ($("#working-text").textContent = e.payload));

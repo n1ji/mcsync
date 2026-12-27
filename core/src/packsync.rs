@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Pack sync: the mods, resource packs, shader packs and configs of an
 //! instance, merged three ways with the pack on the mcsync server.
 //!

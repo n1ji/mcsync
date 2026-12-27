@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Map sync: two devices merging JourneyMap / Xaero data through a real
 //! server, and the HTTP-level checks on the map endpoints.
 
