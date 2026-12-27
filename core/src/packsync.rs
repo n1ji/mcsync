@@ -1375,13 +1375,17 @@ mod tests {
         let own = |name: &str| PackFile { manual: true, downloads: Vec::new(), file_size: 0, ..file(name, name) };
         let path = |name: &str| format!("files/{}", sha(name));
         let mut target = side(&["sodium-1"]);
-        target.files.extend(["private", "huge", "changed", "elsewhere"].map(|n| (sha(n), own(n))));
+        target.files.extend(["private", "changed", "elsewhere"].map(|n| (sha(n), own(n))));
         let mut disk = Disk { hashed: BTreeMap::new(), configs: Tree::new(), skipped: Vec::new() };
-        for (name, content) in [("sodium-1", "sodium-1"), ("private", "private"), ("huge", ""), ("changed", "just now")] {
+        for (name, content) in [("sodium-1", "sodium-1"), ("private", "private"), ("changed", "just now")] {
             std::fs::write(game.join(format!("mods/{name}.jar")), content).unwrap();
             disk.hashed.insert(sha(name), vec![format!("mods/{name}.jar")]);
         }
-        std::fs::File::options().write(true).open(game.join("mods/huge.jar")).unwrap().set_len(MAX_FILE + 1).unwrap();
+        // Zeros, one byte more than the server takes.
+        let huge = "e86b0f6894957e6491651921c60fe783069885c2";
+        std::fs::File::create(game.join("mods/huge.jar")).unwrap().set_len(MAX_FILE + 1).unwrap();
+        target.files.insert(huge.into(), PackFile { hashes: Hashes { sha1: huge.into(), sha512: String::new() }, ..own("huge") });
+        disk.hashed.insert(huge.into(), vec!["mods/huge.jar".into()]);
 
         let settings = FileEntry { sha256: "x".into(), size: 1, mtime: 1 };
         let mut tree = Tree::from([("overrides/options.txt".to_string(), settings)]);
@@ -1393,7 +1397,7 @@ mod tests {
         // A computer that has none of these files gets the one from the pack.
         disk.hashed.clear();
         let p = plan(&disk, &side(&[]), &target, &mirror);
-        assert_eq!(p.absent, BTreeSet::from(["huge", "changed", "elsewhere"].map(sha)));
+        assert_eq!(p.absent, BTreeSet::from([huge.to_string(), sha("changed"), sha("elsewhere")]));
         assert_eq!(p.download.iter().map(|(_, to)| to.as_str()).collect::<BTreeSet<_>>(), ["mods/private.jar", "mods/sodium-1.jar"].into());
 
         // Somebody found a download, or removed the mod.
