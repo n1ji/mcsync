@@ -1,3 +1,6 @@
+# mcsync by n1ji, https://github.com/n1ji/mcsync
+# GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+#
 # Build from the repo root:  docker build -f server/Dockerfile -t mcsync-server .
 FROM rust:1.99-slim-bookworm AS build
 WORKDIR /src

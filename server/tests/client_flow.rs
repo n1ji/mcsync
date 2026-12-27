@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! End-to-end: two devices syncing one world through the core client and
 //! its conflict handling.
 

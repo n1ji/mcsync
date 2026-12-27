@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Modrinth App. Instance folders live in `<data>/profiles/<path>/`; metadata
 //! lives in the app's SQLite DB (`<data>/app.db`). The user can move the
 //! instances to another folder in the app's settings; the DB stays.

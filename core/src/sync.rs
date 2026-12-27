@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! World pull/push with conflict detection, and world locks.
 //!
 //! A local world records the server version it was based on. If the server

@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Local sync state: which server version each local world was based on,
 //! and which pack each instance is linked to. Kept outside game folders.
 

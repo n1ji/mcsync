@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! File hashes used for mod resolution: sha1/sha512 (Modrinth) and the
 //! CurseForge murmur2 fingerprint.
 

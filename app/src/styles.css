@@ -1,3 +1,6 @@
+/* mcsync by n1ji, https://github.com/n1ji/mcsync
+   GPL-3.0-or-later. These two lines have to stay, see NOTICE.md. */
+
 /* Native desktop tool: system font, stone greys, one grass-green accent.
    Spacing 4-8-12-16-24-32-48, type 12-14-17-20-24 (ratio 1.2), radii 6 and 10. */
 :root {
@@ -63,6 +66,8 @@ button.quiet { border-color: transparent; background: none; }
 button.quiet:hover { background: var(--hover); }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
 button.primary:hover { background: var(--accent-hover); }
+button.link { padding: 0; border: 0; border-radius: 2px; background: none; color: var(--accent); text-decoration: underline; }
+button.link:hover { color: var(--accent-hover); }
 button small { display: block; color: var(--muted); font-size: 12px; }
 input, textarea { width: 100%; padding: 6px 8px; }
 textarea { resize: vertical; }

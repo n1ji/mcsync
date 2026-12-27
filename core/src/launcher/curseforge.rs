@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! CurseForge app. Instances in `~/curseforge/minecraft/Instances/<name>/`
 //! (`curseforge/...` in the Documents folder on macOS) with `minecraftinstance.json`.
 //!

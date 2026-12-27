@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Plumbing shared by pack and map sync: cached hashing, safe writes, and
 //! content-addressed blobs on their way to and from the server.
 

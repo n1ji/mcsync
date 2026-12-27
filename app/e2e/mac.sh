@@ -1,4 +1,7 @@
 #!/bin/bash
+# mcsync by n1ji, https://github.com/n1ji/mcsync
+# GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+#
 # Uses the installed Mac app like a person would, with a real server and a
 # pretend Minecraft: start it, play, and quit with Cmd+Q.
 #

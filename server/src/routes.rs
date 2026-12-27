@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 use crate::auth::{generate_token, hash_pairing_code, hash_token, valid_device_name, ClientKey, Device};
 use crate::db::{CommitResult, LockResult};
 use crate::filesets::valid_sha;

@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Tauri backend for mcsync. Thin layer over `mcsync-core`: sessions and
 //! sync live there, this file only passes views and answers along.
 //!
@@ -274,6 +277,7 @@ async fn sync_maps(app: App<'_>, key: String, item: Option<String>) -> CmdResult
 #[derive(Serialize)]
 struct SettingsView {
     settings: Settings,
+    version: &'static str,
     curseforge_key_set: bool,
     git_token_set: bool,
 }
@@ -282,6 +286,7 @@ struct SettingsView {
 async fn get_settings() -> CmdResult<SettingsView> {
     Ok(SettingsView {
         settings: Settings::load().map_err(err)?,
+        version: env!("CARGO_PKG_VERSION"),
         curseforge_key_set: Secret::CurseForgeApiKey.is_set(),
         git_token_set: Secret::GitToken.is_set(),
     })
@@ -329,6 +334,12 @@ async fn open_mods(handle: AppHandle, key: String) -> CmdResult<()> {
     let mods = launcher::find_instance(&settings.launchers, &key).map_err(err)?.game_dir.join("mods");
     std::fs::create_dir_all(&mods).map_err(err)?;
     handle.opener().open_path(mods.to_string_lossy(), None::<&str>).map_err(err)
+}
+
+/// Open mcsync's page, with its source code and license, in the browser.
+#[tauri::command]
+fn open_project_page(handle: AppHandle) -> CmdResult<()> {
+    handle.opener().open_url("https://github.com/n1ji/mcsync", None::<&str>).map_err(err)
 }
 
 pub fn run() {
@@ -384,6 +395,7 @@ pub fn run() {
             set_secret,
             reveal_path,
             open_mods,
+            open_project_page,
         ])
         .run(tauri::generate_context!())
         .expect("error while running mcsync");

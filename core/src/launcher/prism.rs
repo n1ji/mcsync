@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Prism Launcher format, shared by PineconeMC (formerly ElyPrismLauncher).
 //!
 //! `<data>/instances/<folder>/instance.cfg` + `mmc-pack.json`, game files in

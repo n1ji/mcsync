@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Resolve local files to download sources by hash.
 //!
 //! 1. Modrinth: `POST /v2/version_files` with sha512 hashes.

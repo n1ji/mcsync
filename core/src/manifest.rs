@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Launcher-neutral pack manifest.
 //!
 //! The on-disk format is a superset of Modrinth's `modrinth.index.json`

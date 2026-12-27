@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 // Clicks through the real app on Windows, with a real server, two throwaway
 // computers and a pretend Minecraft:
 //
@@ -217,6 +220,11 @@ try {
   step("a game started without mcsync");
   await ui.click("Settings");
   await ui.shows(`Connected to ${SERVER} as`);
+  const about = await ui.js(`document.querySelector("#btn-project").parentElement.innerText`);
+  check("the mention in the settings", /^mcsync \d+\.\d+\.\d+ by n1ji, github\.com\/n1ji\/mcsync$/.test(about), true);
+  await ui.js(`document.querySelector("#btn-project").scrollIntoView()`);
+  await shot("about");
+  await ui.js(`document.querySelector("#dlg-settings").scrollTop = 0`);
   await shot("settings");
   await ui.js(`document.querySelector("#settings-form [name=auto_mode]").checked = true`);
   await ui.click("Save", "#dlg-settings");

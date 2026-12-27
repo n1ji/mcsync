@@ -1,3 +1,6 @@
+// mcsync by n1ji, https://github.com/n1ji/mcsync
+// GPL-3.0-or-later. These two lines have to stay, see NOTICE.md.
+
 //! Pack folders on disk: walking them, turning one into an import file for
 //! a launcher, the lists of synced worlds and maps, and backups of replaced
 //! files.
