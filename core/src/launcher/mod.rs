@@ -181,14 +181,25 @@ pub fn unique_dir(parent: &Path, name: &str) -> PathBuf {
     candidate
 }
 
+/// Stands in for the folders where launchers usually are. The click-through
+/// tests set it, so that they never see the real launchers of a computer.
+fn pretend_dir() -> Option<PathBuf> {
+    std::env::var_os("MCSYNC_LAUNCHERS_DIR").map(PathBuf::from)
+}
+
 /// Platform default base for per-user app data (`%APPDATA%`,
 /// `~/Library/Application Support`, `~/.local/share`).
 pub(crate) fn user_data_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf())
+    pretend_dir().or_else(|| directories::BaseDirs::new().map(|b| b.data_dir().to_path_buf()))
 }
 
 pub(crate) fn home_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+    pretend_dir().or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()))
+}
+
+/// OneDrive likes to move this one, so ask the system for it.
+pub(crate) fn documents_dir() -> Option<PathBuf> {
+    pretend_dir().or_else(|| directories::UserDirs::new().and_then(|d| d.document_dir().map(Path::to_path_buf)))
 }
 
 /// Parse a simple INI file into `section.key -> value` (Prism configs).

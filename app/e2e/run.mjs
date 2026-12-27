@@ -42,6 +42,7 @@ const env = (who) => ({
   ...process.env,
   MCSYNC_CONFIG_DIR: join(work, who, "config"),
   MCSYNC_DATA_DIR: join(work, who, "data"),
+  MCSYNC_LAUNCHERS_DIR: join(work, who),
   WEBVIEW2_USER_DATA_FOLDER: join(work, who, "webview"),
 });
 const run = (exe, args, options) => {
@@ -90,6 +91,10 @@ for (const who of ["pc", "mac"]) {
 }
 mkdirSync(join(work, "pc", "curseforge", "Instances"), { recursive: true });
 mcsync("pc", "config", "set", "curseforge-dir", join(work, "pc", "curseforge", "Instances"));
+for (const who of ["pc", "mac"]) {
+  const folders = JSON.parse(mcsync(who, "detect", "--json")).map((l) => l.data_dir);
+  check(`real launchers that ${who} can see`, folders.filter((f) => !f.startsWith(work)).join(", "), "");
+}
 
 // ---------- the walkthrough ----------
 
@@ -235,6 +240,21 @@ try {
   write("played without mcsync", "pc", "Skyblock", "saves", "Base", "level.dat");
   second.kill();
   await ui.shows("Uploaded Base.");
+
+  step("two folders of the same launcher");
+  makeInstance("pc/old", "Old Pack");
+  await ui.click("Settings");
+  await ui.shows(`Connected to ${SERVER} as`);
+  const old = join(work, "pc", "old", LAUNCHER);
+  await ui.js(`document.querySelector("#settings-form [name=prism_dirs]").value += ${JSON.stringify(`\n${old}`)}`);
+  await ui.click("Save", "#dlg-settings");
+  await ui.until("the other folder", `document.querySelector("#list").textContent.includes("Old Pack")`);
+  const twice = await ui.js(`(() => {
+    const names = [...document.querySelectorAll("#list h2, #list button.row .row-name")].map((e) => e.textContent);
+    return names.filter((n, i) => names.indexOf(n) !== i).join();
+  })()`);
+  check("launchers and instances that are listed twice", twice, "");
+  await shot("two-folders");
 
   step("the server is off");
   server.kill();

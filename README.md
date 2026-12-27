@@ -168,7 +168,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cd app && npm ci && npx tauri dev
 ```
 
-On Windows, this clicks through the real app with a real server and a pretend Minecraft:
+On Windows, this clicks through the real app with a real server and a pretend Minecraft. It uses its own launcher folders and never sees your real ones:
 
 ```sh
 cd app && npx tauri build && cd ..

@@ -10,7 +10,7 @@
 //! (`manifest.json` + `overrides/`) for the app's Import.
 
 use super::{
-    home_dir, FileHint, Instance, Launcher, LauncherKind, NewInstance, WriteOutcome,
+    documents_dir, home_dir, FileHint, Instance, Launcher, LauncherKind, NewInstance, WriteOutcome,
 };
 use crate::error::{Error, IoContext, Result};
 use crate::manifest::{slugify, CurseForgeRef, Loader, LoaderKind, OVERRIDES_DIR};
@@ -69,9 +69,7 @@ impl CurseForge {
         if let Some(d) = override_dir {
             return Self::open(d);
         }
-        // OneDrive likes to move Documents, so ask the system for it.
-        let documents = directories::UserDirs::new().and_then(|d| d.document_dir().map(Path::to_path_buf));
-        [home_dir(), documents]
+        [home_dir(), documents_dir()]
             .into_iter()
             .flatten()
             .find_map(|d| Self::open(&d.join("curseforge").join("minecraft").join("Instances")))

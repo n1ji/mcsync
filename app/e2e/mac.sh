@@ -44,7 +44,7 @@ press_cmd_q
 is_open && fail "Cmd+Q did not quit the app."
 
 step "pair, which uses the keychain"
-export MCSYNC_CONFIG_DIR="$work/config" MCSYNC_DATA_DIR="$work/data"
+export MCSYNC_CONFIG_DIR="$work/config" MCSYNC_DATA_DIR="$work/data" MCSYNC_LAUNCHERS_DIR="$work"
 address=127.0.0.1:18080
 "$programs/mcsync-server" --data "$work/server" serve --bind "$address" &
 sleep 2

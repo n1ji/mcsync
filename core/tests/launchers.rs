@@ -160,3 +160,21 @@ fn curseforge_reads_instance_and_hints() {
     let cf = hint.curseforge.as_ref().unwrap();
     assert_eq!((cf.project_id, cf.file_id, cf.distributable), (414401, 4556106, false));
 }
+
+#[test]
+fn launchers_with_the_same_name_say_their_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dirs = ["one", "two"].map(|d| tmp.path().join(d).join("PrismLauncher"));
+    for d in &dirs {
+        std::fs::create_dir_all(d.join("instances/Pack")).unwrap();
+        std::fs::write(d.join("instances/Pack/instance.cfg"), "[General]\nname=Pack\n").unwrap();
+    }
+    // The launchers of the computer that runs this test follow after these two.
+    let found = PrismLauncher::detect(&dirs);
+    for (l, dir) in found.iter().zip(&dirs) {
+        assert_eq!(l.label(), format!("Prism Launcher ({})", dir.display()));
+        assert_eq!(l.read_instance("Pack").unwrap().launcher_label, l.label());
+    }
+    let labels: std::collections::HashSet<_> = found.iter().map(|l| l.label()).collect();
+    assert!(found.len() >= 2 && labels.len() == found.len());
+}
