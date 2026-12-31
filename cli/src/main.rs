@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mcsync_core::client::Store;
 use mcsync_core::config::{data_dir, Secret, Settings};
 use mcsync_core::launcher::{self, Instance, Launcher, LauncherKind};
-use mcsync_core::manifest::{slugify, write_mrpack};
+use mcsync_core::manifest::{slugify, write_mrpack, Manifest};
 use mcsync_core::maps;
 use mcsync_core::packsync::{mirror_dir, Installed, PackSync};
 use mcsync_core::pairing;
@@ -483,8 +483,13 @@ async fn run(cmd: Cmd, mut settings: Settings) -> Result<()> {
         Cmd::Mrpack { pack, out } => {
             let (client, resolver) = (settings.connect()?, Resolver::new(None));
             let packs = PackSync { client: &client, resolver: &resolver, data_dir: &data, progress: &quiet };
-            write_mrpack(&packs.refresh_mirror(&slugify(&pack)).await?, &out)?;
+            let dir = packs.refresh_mirror(&slugify(&pack)).await?;
+            write_mrpack(&dir, &out)?;
             println!("Wrote {}", out.display());
+            let own = Manifest::load(&dir)?.files.iter().filter(|f| f.own_file(&dir).is_some()).count();
+            if own > 0 {
+                println!("Mods that can't be downloaded are inside the file ({own}). Ask their authors before you share it.");
+            }
         }
         Cmd::Worlds => {
             println!("{}", serde_json::to_string_pretty(&settings.connect()?.list_worlds().await?)?);

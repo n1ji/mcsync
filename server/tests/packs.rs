@@ -39,10 +39,14 @@ async fn a_pack_travels_to_another_computer() {
     let r = pc.sync(&a).await;
     assert_eq!((r.revision, r.uploaded, r.added.len(), r.missing.len()), (1, true, 0, 0));
     assert_eq!(r.backup_dir, None);
+    // Nobody hosts this one, so the server has to.
+    assert_eq!(r.stored, ["mods/private.jar"]);
+    let note = "Stored 1 mod on your server that can't be downloaded anywhere else: private.jar.";
+    assert!(r.notes().iter().any(|n| n == note), "{:?}", r.notes());
     // Nothing changed: no new revision and no look-ups.
     let lookups = host.lookups();
     let r = pc.sync(&a).await;
-    assert_eq!((r.revision, r.uploaded), (1, false));
+    assert_eq!((r.revision, r.uploaded, r.stored.len()), (1, false, 0));
     assert_eq!(host.lookups(), lookups);
 
     let list = mac.sync_engine().list().await.unwrap();
@@ -54,32 +58,114 @@ async fn a_pack_travels_to_another_computer() {
     let (b, r) = mac.get().await;
     assert_eq!((b.name.as_str(), b.mc_version.as_deref()), ("My Pack", Some("1.20.1")));
     assert_eq!(b.loader, a.loader);
-    assert_eq!(r.added, ["mods/sodium-1.jar"]);
-    assert_eq!(r.missing, ["mods/private.jar"], "nobody hosts it, so the user has to get it");
-    assert_eq!(mods(&b), ["sodium-1.jar"]);
+    assert_eq!((r.added.len(), r.missing.len(), r.uploaded), (2, 0, false));
+    assert_eq!(mods(&b), ["private.jar", "sodium-1.jar"]);
+    assert_eq!(read(&b, "mods/private.jar"), "private.jar");
     assert_eq!(read(&b, "config/sodium/options.json"), "high");
     assert_eq!(read(&b, "options.txt"), "fov:0.5");
     assert_eq!(read(&b, "resourcepacks/Mine.zip"), "textures");
     assert!(!b.game_dir.join("config/debug.log").exists());
     assert!(!b.game_dir.join("saves").exists());
     no_leftovers(&b);
-
-    // The missing mod is not a removal, and stays on the list until the user
-    // agrees to play without it.
     let r = mac.sync(&b).await;
-    assert_eq!((r.uploaded, r.missing.len()), (false, 1));
-    accept_missing(&mac.data, &b).unwrap();
-    assert!(mac.sync(&b).await.missing.is_empty());
-    // Put there by hand, under whatever name the browser gave it.
-    put(&b, "mods/private (1).jar", "private.jar");
-    let r = mac.sync(&b).await;
-    assert_eq!((r.uploaded, r.missing.len()), (false, 0));
-    assert_eq!(mods(&b), ["private (1).jar", "sodium-1.jar"]);
+    assert_eq!((r.uploaded, r.added.len(), r.removed.len()), (false, 0, 0));
     assert_eq!(mods(&a), ["old.jar.disabled", "private.jar", "sodium-1.jar"]);
 
     // Getting it twice makes a second instance.
     let (c, _) = mac.get().await;
     assert_ne!(c.root, b.root);
+}
+
+#[tokio::test]
+async fn a_mod_that_nobody_can_send_yet() {
+    let (srv, host, tmp) = setup().await;
+    let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
+    let a = pc.make_instance(&["sodium-1.jar", "private.jar", "secret.jar"]);
+    pc.sync(&a).await;
+    pc.drop_own_files().await;
+
+    let (b, mut r) = mac.get().await;
+    r.missing.sort();
+    assert_eq!((r.added, r.missing), (vec!["mods/sodium-1.jar".into()], vec!["mods/private.jar".into(), "mods/secret.jar".into()]));
+    assert_eq!(mods(&b), ["sodium-1.jar"]);
+    // They are not removals, and stay on the list until the user agrees to
+    // play without them.
+    let r = mac.sync(&b).await;
+    assert_eq!((r.uploaded, r.missing.len()), (false, 2));
+    accept_missing(&mac.data, &b).unwrap();
+    assert!(mac.sync(&b).await.missing.is_empty());
+
+    // One is put there by hand, under whatever name the browser gave it. Now
+    // this computer can send it to the others.
+    put(&b, "mods/private (1).jar", "private.jar");
+    let r = mac.sync(&b).await;
+    assert_eq!((r.uploaded, r.stored, r.missing.len()), (true, vec!["mods/private.jar".to_string()], 0));
+    assert_eq!(mods(&b), ["private (1).jar", "sodium-1.jar"]);
+
+    // The next sync of the computer that always had them sends the rest.
+    let r = pc.sync(&a).await;
+    assert_eq!((r.stored, r.added.len()), (vec!["mods/secret.jar".to_string()], 0));
+    let r = mac.sync(&b).await;
+    assert_eq!((r.added, r.uploaded), (vec!["mods/secret.jar".to_string()], false));
+    assert_eq!(read(&b, "mods/secret.jar"), "secret.jar");
+}
+
+#[tokio::test]
+async fn stored_mods_are_updated_and_removed_like_others() {
+    let (srv, host, tmp) = setup().await;
+    let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
+    let a = pc.make_instance(&["sodium-1.jar", "private-1.jar"]);
+    pc.sync(&a).await;
+    let (b, _) = mac.get().await;
+    let stored = async || pc.on_server().await.into_keys().filter(|p| p.starts_with("files/")).count();
+    assert_eq!(stored().await, 1);
+
+    remove(&a, "mods/private-1.jar");
+    put(&a, "mods/private-2.jar", "private-2.jar");
+    assert_eq!(pc.sync(&a).await.stored, ["mods/private-2.jar"]);
+    assert_eq!(stored().await, 1);
+    let r = mac.sync(&b).await;
+    assert_eq!((r.added, r.removed), (vec!["mods/private-2.jar".to_string()], vec!["mods/private-1.jar".to_string()]));
+    assert_eq!(std::fs::read_to_string(r.backup_dir.unwrap().join("mods/private-1.jar")).unwrap(), "private-1.jar");
+
+    remove(&b, "mods/private-2.jar");
+    assert!(mac.sync(&b).await.uploaded);
+    assert_eq!(stored().await, 0);
+    assert_eq!(pc.sync(&a).await.removed, ["mods/private-2.jar"]);
+    assert_eq!((mods(&a), mods(&b)), (vec!["sodium-1.jar".to_string()], vec!["sodium-1.jar".to_string()]));
+}
+
+#[tokio::test]
+async fn a_wrong_file_on_the_server_is_not_used() {
+    let (srv, host, tmp) = setup().await;
+    let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
+    let a = pc.make_instance(&["sodium-1.jar", "private.jar"]);
+    pc.sync(&a).await;
+    let evil = async || {
+        let sha256 = sha256_hex(b"evil");
+        pc.client.upload(Store::Packs, "my-pack", blob_tar(&[(sha256.clone(), b"evil".to_vec())]).unwrap()).await.unwrap();
+        pc.tamper(|files| {
+            files.iter_mut().filter(|(p, _)| p.starts_with("files/")).for_each(|(_, f)| (f.sha256, f.size) = (sha256.clone(), 4));
+            files.insert("files/evil.jar".into(), FileEntry { sha256, size: 4, mtime: 1 });
+        })
+        .await;
+    };
+    evil().await;
+    let (b, r) = mac.get().await;
+    assert_eq!((r.added, r.missing), (vec!["mods/sodium-1.jar".to_string()], vec!["mods/private.jar".to_string()]));
+    assert_eq!(mods(&b), ["sodium-1.jar"]);
+
+    // The computer that has the right one sends it again.
+    assert_eq!(pc.sync(&a).await.stored, ["mods/private.jar"]);
+    assert!(!pc.on_server().await.contains_key("files/evil.jar"));
+    assert_eq!(mac.sync(&b).await.added, ["mods/private.jar"]);
+    assert_eq!(read(&b, "mods/private.jar"), "private.jar");
+
+    // Wrong again, and removed before anybody could repair it.
+    evil().await;
+    remove(&b, "mods/private.jar");
+    assert!(mac.sync(&b).await.uploaded);
+    assert_eq!(pc.sync(&a).await.removed, ["mods/private.jar"]);
 }
 
 #[tokio::test]
@@ -301,16 +387,17 @@ async fn a_new_server_gets_the_pack_again() {
     let (mut pc, mut mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
     let a = pc.make_instance(&["sodium-1.jar", "private.jar"]);
     pc.sync(&a).await;
+    pc.drop_own_files().await;
     let (b, _) = mac.get().await;
     put(&a, "config/x.json", "1");
-    pc.sync(&a).await;
+    assert_eq!(pc.sync(&a).await.revision, 3);
 
     let srv = common::start(|_| {}).await;
     pc.client = SyncClient::new(&srv.url, &srv.tokens[0]).unwrap();
     mac.client = SyncClient::new(&srv.url, &srv.tokens[1]).unwrap();
     // The Mac never had private.jar and sets the server up first, moving it
     // past the revision the PC last saw.
-    for n in 1..=3 {
+    for n in 1..=4 {
         put(&b, "config/y.json", &n.to_string());
         assert_eq!(mac.sync(&b).await.revision, n);
     }
@@ -318,7 +405,7 @@ async fn a_new_server_gets_the_pack_again() {
     pc.asks(&a).await;
     assert_eq!(mods(&a), ["private.jar", "sodium-1.jar"]);
     pc.try_sync(&a, Some(Pick::Local)).await.unwrap();
-    assert_eq!(mac.sync(&b).await.missing, ["mods/private.jar"]);
+    assert_eq!(mac.sync(&b).await.added, ["mods/private.jar"]);
     assert_eq!(read(&b, "config/x.json"), "1");
 }
 
@@ -349,26 +436,40 @@ async fn other_launchers_get_an_import_file() {
         zip.by_name(name).ok()?.read_to_string(&mut text).unwrap();
         Some(text)
     };
-    let install = async |l: &dyn Launcher| match mac.sync_engine().install("my-pack", l, &tmp.path().join("exports")).await {
-        Ok(Installed::ImportFile { path, manual }) => {
-            assert_eq!(manual, ["mods/private.jar"]);
-            path
+    let install = async |l: &dyn Launcher, missing: &[&str]| {
+        match mac.sync_engine().install("my-pack", l, &tmp.path().join("exports")).await {
+            Ok(Installed::ImportFile { path, manual }) => {
+                assert_eq!(manual, missing);
+                path
+            }
+            other => panic!("{other:?}"),
         }
-        other => panic!("{other:?}"),
     };
 
     std::fs::create_dir_all(tmp.path().join("modrinth/profiles")).unwrap();
-    let mrpack = install(&ModrinthApp::open(&tmp.path().join("modrinth")).unwrap()).await;
+    let modrinth = ModrinthApp::open(&tmp.path().join("modrinth")).unwrap();
+    let mrpack = install(&modrinth, &[]).await;
     let index: serde_json::Value = serde_json::from_str(&entry(&mrpack, "modrinth.index.json").unwrap()).unwrap();
     assert_eq!((index["name"].as_str(), index["files"].as_array().unwrap().len()), (Some("My Pack"), 1));
     assert_eq!(entry(&mrpack, "overrides/config/a.json").as_deref(), Some("1"));
+    assert_eq!(entry(&mrpack, "overrides/mods/private.jar").as_deref(), Some("private.jar"));
+    assert_eq!(entry(&mrpack, "overrides/mods/sodium-1.jar"), None, "the launcher downloads it");
 
     // CurseForge can't fetch from Modrinth, so the mod itself is in the zip.
     std::fs::create_dir_all(tmp.path().join("cf")).unwrap();
-    let zip = install(&CurseForge::open(&tmp.path().join("cf")).unwrap()).await;
+    let curseforge = CurseForge::open(&tmp.path().join("cf")).unwrap();
+    let zip = install(&curseforge, &[]).await;
     let manifest: serde_json::Value = serde_json::from_str(&entry(&zip, "manifest.json").unwrap()).unwrap();
     assert_eq!(manifest["minecraft"]["modLoaders"][0]["id"], "fabric-0.15.11");
     assert_eq!(entry(&zip, "overrides/mods/sodium-1.jar").as_deref(), Some("sodium-1.jar"));
+    assert_eq!(entry(&zip, "overrides/mods/private.jar").as_deref(), Some("private.jar"));
+    assert_eq!(entry(&zip, "overrides/config/a.json").as_deref(), Some("1"));
+
+    // The user hears about mods that are not in the file.
+    pc.drop_own_files().await;
+    let mrpack = install(&modrinth, &["mods/private.jar"]).await;
+    assert_eq!(entry(&mrpack, "overrides/mods/private.jar"), None);
+    install(&curseforge, &["mods/private.jar"]).await;
 }
 
 #[tokio::test]

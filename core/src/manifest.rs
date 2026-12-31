@@ -9,12 +9,13 @@
 //! directory zipped up is a valid `.mrpack`.
 //!
 //! Pack layout, the same on the server, in the local mirror and in the
-//! optional git backup:
+//! optional git backup (which leaves out `files/`):
 //! ```text
 //! <slug>/modrinth.index.json
 //! <slug>/worlds.json, <slug>/maps.json
 //! <slug>/overrides/config/...
 //! <slug>/overrides/options.txt
+//! <slug>/files/<sha1>             mods that have no download
 //! ```
 
 use crate::error::{Error, IoContext, Result};
@@ -26,6 +27,7 @@ use std::path::{Path, PathBuf};
 
 pub const INDEX_FILE: &str = "modrinth.index.json";
 pub const OVERRIDES_DIR: &str = "overrides";
+pub const FILES_DIR: &str = "files";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -174,7 +176,8 @@ pub struct PackFile {
     pub modrinth: Option<ModrinthRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub curseforge: Option<CurseForgeRef>,
-    /// No automatic download source: the user must place this file manually.
+    /// Has no download. The file itself is in the pack (see
+    /// [`PackFile::own_file`]), or else the user has to get it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
 }
@@ -182,6 +185,18 @@ pub struct PackFile {
 impl PackFile {
     pub fn file_name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    /// Where a file that has no download belongs inside a pack.
+    pub fn own_path(&self) -> Option<String> {
+        let sha1 = self.hashes.sha1.to_ascii_lowercase();
+        let ok = self.manual && sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit());
+        ok.then(|| format!("{FILES_DIR}/{sha1}"))
+    }
+
+    /// That file, if the pack has it.
+    pub fn own_file(&self, pack_dir: &Path) -> Option<PathBuf> {
+        self.own_path().map(|p| pack_dir.join(p)).filter(|p| p.is_file())
     }
 }
 
@@ -240,8 +255,9 @@ impl Manifest {
         loader_in(&self.dependencies)
     }
 
-    pub fn manual_files(&self) -> impl Iterator<Item = &PackFile> {
-        self.files.iter().filter(|f| f.manual)
+    /// Files that the user has to get: no download, and not in the pack.
+    pub fn missing_files(&self, pack_dir: &Path) -> Vec<String> {
+        self.files.iter().filter(|f| f.manual && f.own_file(pack_dir).is_none()).map(|f| f.path.clone()).collect()
     }
 
     /// Reject manifests with unsafe paths before acting on them.
@@ -312,8 +328,8 @@ pub fn slugify(name: &str) -> String {
     out
 }
 
-/// Zip a pack directory into a `.mrpack` file. Only files referenced by URL
-/// stay out of the archive; overrides are included.
+/// Zip a pack directory into a `.mrpack` file. Files that have a download
+/// stay out of the archive; everything else in the pack is included.
 pub fn write_mrpack(pack_dir: &Path, out: &Path) -> Result<PathBuf> {
     let manifest = Manifest::load(pack_dir)?;
     let file = std::fs::File::create(out).at(out)?;
@@ -321,8 +337,8 @@ pub fn write_mrpack(pack_dir: &Path, out: &Path) -> Result<PathBuf> {
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
 
-    // `.mrpack` requires every file entry to have a download; manual files
-    // are left out of the index and reported to the user instead.
+    // `.mrpack` requires every file entry to have a download; the others go
+    // in as overrides.
     let mut index = manifest.clone();
     index.files.retain(|f| !f.manual && !f.downloads.is_empty());
     zip.start_file(INDEX_FILE, opts)?;
@@ -336,6 +352,12 @@ pub fn write_mrpack(pack_dir: &Path, out: &Path) -> Result<PathBuf> {
             zip.start_file(name, opts)?;
             let bytes = std::fs::read(entry.path()).at(entry.path())?;
             zip.write_all(&bytes).at(out)?;
+        }
+    }
+    for f in &manifest.files {
+        if let Some(src) = f.own_file(pack_dir) {
+            zip.start_file(format!("{OVERRIDES_DIR}/{}", f.path), opts)?;
+            zip.write_all(&std::fs::read(&src).at(&src)?).at(out)?;
         }
     }
     zip.finish()?;
@@ -385,6 +407,19 @@ mod tests {
         let mut m = sample();
         m.files[0].downloads = vec!["http://insecure/x.jar".into()];
         assert!(m.validate().is_err());
+    }
+
+    #[test]
+    fn own_files_have_no_download_and_a_real_hash() {
+        let mut f = sample().files.remove(0);
+        f.hashes.sha1 = "AB".repeat(20);
+        assert_eq!(f.own_path(), None, "it can be downloaded");
+        f.manual = true;
+        assert_eq!(f.own_path(), Some(format!("files/{}", "ab".repeat(20))));
+        for bad in ["", "../../evil", "aa", &"zz".repeat(20)] {
+            f.hashes.sha1 = bad.into();
+            assert_eq!(f.own_path(), None, "{bad}");
+        }
     }
 
     #[test]

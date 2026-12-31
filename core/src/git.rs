@@ -9,7 +9,8 @@
 //! keychain (HTTPS), then git's own credential helper.
 
 use crate::error::{Error, Result};
-use crate::pack::{copy_tree, walk_pack_dir};
+use crate::manifest::FILES_DIR;
+use crate::pack::{copy_into, walk_pack_dir};
 use git2::{
     build::CheckoutBuilder, Cred, CredentialType, FetchOptions, IndexAddOption, PushOptions,
     RemoteCallbacks, Repository, Signature,
@@ -250,7 +251,9 @@ pub fn backup_pack(path: &Path, url: &str, token: Option<String>, slug: &str, pa
         if dest.exists() {
             std::fs::remove_dir_all(&dest).map_err(|e| Error::Io { path: dest.clone(), source: e })?;
         }
-        copy_tree(pack_dir, &dest)?;
+        for e in backup_files(pack_dir) {
+            copy_into(e.path(), &dest.join(e.path().strip_prefix(pack_dir).expect("under pack dir")))?;
+        }
         repo.commit_all(&format!("mcsync: update {slug}"))?;
         attempts += 1;
         match repo.push() {
@@ -261,10 +264,18 @@ pub fn backup_pack(path: &Path, url: &str, token: Option<String>, slug: &str, pa
     }
 }
 
+/// What belongs in the repo: everything but the mods that have no download.
+/// They would make it huge, and their authors may not want them in a place
+/// that other people can see.
+fn backup_files(pack_dir: &Path) -> impl Iterator<Item = walkdir::DirEntry> {
+    let own = pack_dir.join(FILES_DIR);
+    walk_pack_dir(pack_dir).filter(move |e| !e.path().starts_with(&own))
+}
+
 fn same_files(a: &Path, b: &Path) -> Result<bool> {
     let list = |dir: &Path| -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let mut out = Vec::new();
-        for e in walk_pack_dir(dir) {
+        for e in backup_files(dir) {
             let data = std::fs::read(e.path()).map_err(|s| Error::Io { path: e.path().into(), source: s })?;
             out.push((e.path().strip_prefix(dir).expect("under dir").to_path_buf(), data));
         }
@@ -377,6 +388,10 @@ mod tests {
 
         assert!(run("a", "p", &pack("p1", &[("index.json", "1"), ("overrides/old.txt", "x")])));
         assert!(!run("a", "p", &tmp.path().join("p1")), "nothing new");
+        // Mods that only the server has stay out of the repo.
+        assert!(!run("a", "p", &pack("p1", &[("index.json", "1"), ("overrides/old.txt", "x"), ("files/aa", "mod")])));
+        assert!(run("a", "p", &pack("p1", &[("index.json", "1b"), ("files/aa", "mod")])));
+        assert!(!tmp.path().join("a/packs/p/files").exists());
         // Another computer, another state of the same pack, and a second pack.
         assert!(run("b", "p", &pack("p2", &[("index.json", "2")])));
         assert!(run("b", "q", &pack("q", &[("index.json", "q")])));

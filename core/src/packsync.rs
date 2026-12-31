@@ -11,6 +11,8 @@
 //! - Mods, resource packs and shader packs are compared by content, not by
 //!   name. What one computer added or removed since its last sync is added
 //!   or removed on the others.
+//! - Mods that have no download are kept in the pack itself, so the other
+//!   computers get them from the server.
 //! - If two computers moved the same mod to different versions, the version
 //!   that reached the server first stays.
 //! - Configs: the changed copy wins; if both changed, the newest one.
@@ -22,13 +24,13 @@
 use crate::blocking;
 use crate::client::{FileEntry, SetInfo, Store, SyncClient, Tree};
 use crate::error::{Error, IoContext, Result};
-use crate::files::{self, mtime_ms, now_ms, sha256_file, sha256_hex, write_into, write_json, HashCache};
+use crate::files::{self, mtime_ms, now_ms, sha256_file, sha256_hex, write_into, write_json, HashCache, MAX_FILE};
 use crate::hashing::{hash_file, sha1_file};
 use crate::launcher::{is_safe_component, Instance, Launcher, LauncherKind, NewInstance, WriteOutcome};
-use crate::manifest::{loader_in, slugify, LoaderKind, Manifest, PackFile, INDEX_FILE, OVERRIDES_DIR};
+use crate::manifest::{loader_in, slugify, LoaderKind, Manifest, PackFile, FILES_DIR, INDEX_FILE, OVERRIDES_DIR};
 use crate::maps::MapItem;
 use crate::pack::{self, Backup, Lists, MAPS_FILE, WORLDS_FILE};
-use crate::resolve::{LocalFile, Resolver};
+use crate::resolve::{mismatch, LocalFile, Resolver};
 use crate::scope::{self, HASHED_DIRS, MAX_OVERRIDE_FILE, OVERRIDE_ROOTS};
 use crate::state::instance_key;
 use futures_util::{FutureExt, StreamExt, TryStreamExt};
@@ -79,6 +81,8 @@ pub struct Report {
     pub revision: u64,
     /// This computer changed mods or settings on the server.
     pub uploaded: bool,
+    /// Mods without a download that this computer sent to the server.
+    pub stored: Vec<String>,
     /// Mods and packs downloaded to this computer.
     pub added: Vec<String>,
     /// Mods and packs moved to the backup.
@@ -87,8 +91,8 @@ pub struct Report {
     pub configs: usize,
     /// Changes made here that lost to a change on the server.
     pub overruled: Vec<String>,
-    /// Pack files that can't be downloaded automatically and that the user
-    /// has not agreed to play without.
+    /// Pack files that can't be downloaded, not even from the server, and
+    /// that the user has not agreed to play without.
     pub missing: Vec<String>,
     /// Files that are too large to sync.
     pub skipped: Vec<String>,
@@ -121,6 +125,7 @@ impl Report {
         note("Another computer updated the same mod first, so its version stays instead of", &mods, "");
         note("Used newer settings from another computer for", &configs, "");
         note("Too large to sync:", &self.skipped.iter().collect::<Vec<_>>(), "");
+        note("Stored", &self.stored.iter().collect::<Vec<_>>(), " on your server that can't be downloaded anywhere else");
         if self.configs > 0 {
             out.push(format!("Updated {} settings file{}.", self.configs, if self.configs == 1 { "" } else { "s" }));
         }
@@ -356,7 +361,10 @@ impl PackSync<'_> {
         // Bring the mirror to the merged state and publish it.
         let empty = Tree::new();
         let remote_tree = remote.as_ref().map(|r| &r.tree).unwrap_or(&empty);
-        let new_tree = write_mirror(inst, slug, &mirror, &local, &target, remote.as_ref(), lists)?;
+        let new_tree = write_mirror(inst, slug, &mirror, &disk, &target, remote.as_ref(), lists)?;
+        let content = |t: &Tree, path: &str| t.get(path).map(|f| f.sha256.clone());
+        let is_new = |path: String| content(&new_tree, &path) != content(remote_tree, &path);
+        let stored = target.files.values().filter(|f| f.own_path().is_some_and(is_new)).map(|f| f.path.clone()).collect();
         let mut revision = remote.as_ref().map(|r| r.revision).unwrap_or(0);
         let without_lists = |t: &Tree| -> Tree {
             t.iter().filter(|(p, _)| *p != WORLDS_FILE && *p != MAPS_FILE).map(|(p, f)| (p.clone(), f.clone())).collect()
@@ -375,7 +383,7 @@ impl PackSync<'_> {
         }
 
         // Then change the instance.
-        let mut plan = plan(&disk, &local, &target);
+        let mut plan = plan(&disk, &local, &target, &mirror);
         let backup_dir = self.apply(&inst.game_dir, &mirror, &mut plan, &target, link).await?;
 
         link.sync_id = Manifest::load(&mirror)?.sync_id;
@@ -395,6 +403,7 @@ impl PackSync<'_> {
             slug: slug.to_string(),
             revision,
             uploaded,
+            stored,
             added: plan.download.iter().map(|(f, _)| f.path.clone()).collect(),
             removed: plan.remove.iter().filter(|p| !is_config(p)).cloned().collect(),
             configs: plan.write.len() + plan.remove.iter().filter(|p| is_config(p)).count(),
@@ -429,6 +438,9 @@ impl PackSync<'_> {
             .filter(|(p, f)| have.get(*p).map(|h| &h.sha256) != Some(&f.sha256))
             .map(|(p, f)| (p.clone(), f.size))
             .collect();
+        if !need.is_empty() {
+            (self.progress)("Downloading from your server".into());
+        }
         for batch in files::batches(&need) {
             let wanted: BTreeSet<String> = batch.iter().map(|p| tree[p].sha256.clone()).collect();
             let wanted: Vec<String> = wanted.into_iter().collect();
@@ -448,6 +460,14 @@ impl PackSync<'_> {
                 return Err(Error::Invalid(format!("the pack on the server has a bad entry ({})", f.path)));
             }
             side.files.insert(f.hashes.sha1.to_ascii_lowercase(), f.clone());
+            // A damaged copy counts as missing, so that a computer that has
+            // the file sends it again.
+            if let Some(own) = f.own_file(mirror) {
+                if let Some(what) = mismatch(f, &std::fs::read(&own).at(&own)?) {
+                    tracing::warn!("ignoring the server's copy of {}: {what} mismatch", f.path);
+                    std::fs::remove_file(&own).at(&own)?;
+                }
+            }
         }
         for (path, f) in &tree {
             if let Some(rel) = path.strip_prefix("overrides/") {
@@ -571,7 +591,11 @@ impl PackSync<'_> {
         let gone: Vec<Option<String>> = futures_util::stream::iter(jobs.into_iter().map(|(f, dest)| {
             let done = &done;
             async move {
-                let gone = match self.resolver.download(&f, &dest).await {
+                let got = match f.own_file(mirror) {
+                    Some(own) => std::fs::copy(&own, &dest).map(|_| ()).at(&own),
+                    None => self.resolver.download(&f, &dest).await,
+                };
+                let gone = match got {
                     Ok(()) => None,
                     Err(Error::Http(e)) if e.status().is_some_and(|s| matches!(s.as_u16(), 403 | 404 | 410)) => {
                         tracing::warn!("{} is no longer available: {e}", f.path);
@@ -664,7 +688,7 @@ impl PackSync<'_> {
         let mirror = self.refresh_mirror(slug).await?;
         let manifest = Manifest::load(&mirror)?;
         if launcher.kind() != LauncherKind::Prism {
-            let manual = manifest.manual_files().map(|f| f.path.clone()).collect();
+            let manual = manifest.missing_files(&mirror);
             let path = pack::write_import_file(&mirror, launcher, export_dir, self.resolver).await?;
             return Ok(Installed::ImportFile { path, manual });
         }
@@ -1076,7 +1100,7 @@ fn write_mirror(
     inst: &Instance,
     slug: &str,
     mirror: &Path,
-    local: &Side,
+    disk: &Disk,
     target: &Side,
     remote: Option<&Remote>,
     lists: &Lists,
@@ -1098,11 +1122,11 @@ fn write_mirror(
         if remote.and_then(|r| r.side.overrides.get(rel)).map(|r| &r.sha256) == Some(&f.sha256) {
             continue;
         }
-        debug_assert!(local.overrides.contains_key(rel));
         let src = inst.game_dir.join(rel);
         write_into(&overrides, rel, &std::fs::read(&src).at(&src)?, f.mtime)?;
         tree.insert(format!("overrides/{rel}"), f.clone());
     }
+    write_own_files(&inst.game_dir, mirror, disk, target, &mut tree)?;
 
     let mut put = |name: &str, bytes: Vec<u8>| -> Result<()> {
         let sha256 = sha256_hex(&bytes);
@@ -1145,12 +1169,43 @@ fn write_mirror(
     Ok(tree)
 }
 
+/// Put the mods that have no download into the pack itself, if they are on
+/// this computer, and take out those that are not needed any more.
+fn write_own_files(game_dir: &Path, mirror: &Path, disk: &Disk, target: &Side, tree: &mut Tree) -> Result<()> {
+    let own: BTreeMap<String, (&String, &PackFile)> =
+        target.files.iter().filter_map(|(sha, f)| Some((f.own_path()?, (sha, f)))).collect();
+    let unused = |path: &String| path.split_once('/').is_some_and(|(dir, _)| dir == FILES_DIR) && !own.contains_key(path);
+    for path in tree.keys().filter(|p| unused(p)).cloned().collect::<Vec<_>>() {
+        let p = mirror.join(&path);
+        match std::fs::remove_file(&p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e).at(&p),
+            _ => tree.remove(&path), // a damaged copy is already gone
+        };
+    }
+    for (path, (sha, f)) in own {
+        let Some(on_disk) = disk.hashed.get(sha).filter(|_| f.own_file(mirror).is_none()) else { continue };
+        let src = game_dir.join(&on_disk[0]);
+        let meta = std::fs::metadata(&src).at(&src)?;
+        if meta.len() > MAX_FILE {
+            continue; // the user has to take it to the other computers
+        }
+        let bytes = std::fs::read(&src).at(&src)?;
+        if mismatch(f, &bytes).is_some() {
+            continue; // it just changed; the next sync sends the new one
+        }
+        let mtime = mtime_ms(&meta);
+        write_into(mirror, &path, &bytes, mtime)?;
+        tree.insert(path, FileEntry { sha256: sha256_hex(&bytes), size: meta.len(), mtime });
+    }
+    Ok(())
+}
+
 /// Changes to make to an instance.
 #[derive(Debug, Default)]
 struct Plan {
     /// Paths to move to the backup.
     remove: Vec<String>,
-    /// Files to download and where to put them.
+    /// Files to download (or take from the pack) and where to put them.
     download: Vec<(PackFile, String)>,
     /// Config paths to copy from the mirror.
     write: Vec<String>,
@@ -1158,7 +1213,7 @@ struct Plan {
     absent: BTreeSet<String>,
 }
 
-fn plan(disk: &Disk, local: &Side, target: &Side) -> Plan {
+fn plan(disk: &Disk, local: &Side, target: &Side, mirror: &Path) -> Plan {
     let mut p = Plan::default();
     let mut taken = BTreeSet::new();
     for (sha, paths) in &disk.hashed {
@@ -1173,7 +1228,7 @@ fn plan(disk: &Disk, local: &Side, target: &Side) -> Plan {
         if disk.hashed.contains_key(sha) {
             continue;
         }
-        if f.manual {
+        if f.manual && f.own_file(mirror).is_none() {
             p.absent.insert(sha.clone());
             continue;
         }
@@ -1310,6 +1365,50 @@ mod tests {
         let mut b = base(&["a", "manual"]);
         b.absent.insert(sha("manual"));
         assert_eq!(merged(b, &["a"], &["a", "manual"]).0, ["a", "manual"]);
+    }
+
+    #[test]
+    fn mods_without_a_download_go_into_the_pack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (game, mirror) = (tmp.path().join("game"), tmp.path().join("pack"));
+        std::fs::create_dir_all(game.join("mods")).unwrap();
+        let own = |name: &str| PackFile { manual: true, downloads: Vec::new(), file_size: 0, ..file(name, name) };
+        let path = |name: &str| format!("files/{}", sha(name));
+        let mut target = side(&["sodium-1"]);
+        target.files.extend(["private", "changed", "elsewhere"].map(|n| (sha(n), own(n))));
+        let mut disk = Disk { hashed: BTreeMap::new(), configs: Tree::new(), skipped: Vec::new() };
+        for (name, content) in [("sodium-1", "sodium-1"), ("private", "private"), ("changed", "just now")] {
+            std::fs::write(game.join(format!("mods/{name}.jar")), content).unwrap();
+            disk.hashed.insert(sha(name), vec![format!("mods/{name}.jar")]);
+        }
+        // Zeros, one byte more than the server takes.
+        let huge = "e86b0f6894957e6491651921c60fe783069885c2";
+        std::fs::File::create(game.join("mods/huge.jar")).unwrap().set_len(MAX_FILE + 1).unwrap();
+        target.files.insert(huge.into(), PackFile { hashes: Hashes { sha1: huge.into(), sha512: String::new() }, ..own("huge") });
+        disk.hashed.insert(huge.into(), vec!["mods/huge.jar".into()]);
+
+        let settings = FileEntry { sha256: "x".into(), size: 1, mtime: 1 };
+        let mut tree = Tree::from([("overrides/options.txt".to_string(), settings)]);
+        write_own_files(&game, &mirror, &disk, &target, &mut tree).unwrap();
+        assert_eq!(tree.keys().collect::<Vec<_>>(), [&path("private"), "overrides/options.txt"]);
+        assert_eq!(tree[&path("private")].sha256, sha256_hex(b"private"));
+        assert_eq!(std::fs::read(mirror.join(path("private"))).unwrap(), b"private");
+
+        // A computer that has none of these files gets the one from the pack.
+        disk.hashed.clear();
+        let p = plan(&disk, &side(&[]), &target, &mirror);
+        assert_eq!(p.absent, BTreeSet::from([huge.to_string(), sha("changed"), sha("elsewhere")]));
+        assert_eq!(p.download.iter().map(|(_, to)| to.as_str()).collect::<BTreeSet<_>>(), ["mods/private.jar", "mods/sodium-1.jar"].into());
+
+        // Somebody found a download, or removed the mod.
+        let mut other = tree.clone();
+        target.files.insert(sha("private"), file("private", "private"));
+        write_own_files(&game, &mirror, &disk, &target, &mut tree).unwrap();
+        assert_eq!(tree.keys().collect::<Vec<_>>(), ["overrides/options.txt"]);
+        assert!(!mirror.join(path("private")).exists());
+        target.files.clear();
+        write_own_files(&game, &mirror, &disk, &target, &mut other).unwrap();
+        assert_eq!(other, tree);
     }
 
     #[test]

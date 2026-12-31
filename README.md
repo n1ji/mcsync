@@ -54,7 +54,7 @@ Sometimes mcsync has to ask you something:
 
 - **Which world do you want to keep?** The same world was changed on two computers, for example because one of them was offline. The copy you don't keep is saved as a backup.
 - **Which mods do you want?** This computer already had a pack with the same name, but with other mods in it.
-- **A mod can't be downloaded automatically.** Some authors don't allow other apps to download their mods, so you have to do it in your browser and put the file in the mods folder. If a mod is only on CurseForge, a free API key in **Settings** can help.
+- **A mod can't be downloaded automatically.** This is rare, because mods that aren't on Modrinth or CurseForge come from your own server. But if a mod is bigger than 64 MB, or if somebody took its download down, you have to get it in your browser and put it in the mods folder.
 
 ## Good to know
 
@@ -120,7 +120,7 @@ docker compose exec mcsync /usr/local/bin/mcsync-server revoke --device NAME
 
 ## How it works
 
-**Mods, resource packs and shaders.** The server only stores which files belong to a pack, and not the files themselves. Every computer downloads them from Modrinth or CurseForge and checks them against their hashes. To find a file there, mcsync looks up its hash on Modrinth, and on CurseForge if you entered an API key. (Resource packs and shaders that neither of them has are stored on your server, up to 10 MB each.) Files are compared by content, so it doesn't matter if they have different names. What you add or remove on one computer is added or removed on the others.
+**Mods, resource packs and shaders.** Most of the time the server only stores which files belong to a pack, and not the files themselves. Every computer downloads them from Modrinth or CurseForge and checks them against their hashes. To find a file there, mcsync looks up its hash on Modrinth, and on CurseForge if you entered an API key. If it can't be downloaded from either of them, the file itself is stored on your server, and your other computers get it from there (mods up to 64 MB each, resource packs and shaders up to 10 MB). Files are compared by content, so it doesn't matter if they have different names. What you add or remove on one computer is added or removed on the others.
 
 **Settings** (`config/` and `options.txt`) are stored on the server. If a file changed on two computers, the newer one wins.
 
@@ -132,7 +132,7 @@ docker compose exec mcsync /usr/local/bin/mcsync-server revoke --device NAME
 
 **Secrets** (the login for your server, API keys) are in the Windows Credential Manager or the Mac's keychain, and never in the settings file. After an update your Mac may ask if mcsync can use its keychain entry, and there you can click **Always Allow**.
 
-**Git backup.** If you want your packs in a git repo as well, enter its address in **Settings > Advanced**. After every sync mcsync commits them there, in the format of Modrinth's `.mrpack`, and it never reads anything back. Please use a private repo, because some mods keep passwords or server addresses in their settings.
+**Git backup.** If you want your packs in a git repo as well, enter its address in **Settings > Advanced**. After every sync mcsync commits them there, in the format of Modrinth's `.mrpack`, and it never reads anything back. Mods that are stored on your server stay out of the repo, because their authors may not want them there. Please use a private repo, because some mods keep passwords or server addresses in their settings.
 
 ## Command line
 

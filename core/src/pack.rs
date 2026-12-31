@@ -126,11 +126,18 @@ pub async fn write_import_file(
     let name = manifest.name.as_str();
     let outcome = if launcher.kind() == LauncherKind::CurseForge {
         // CurseForge fetches files by ID; everything else has to be inside
-        // the zip, so stage a copy of the pack and download those files.
+        // the zip, so stage a copy of the pack and add those files.
         let staging = tempfile::tempdir().at(std::env::temp_dir())?;
-        copy_tree(pack_dir, staging.path())?;
-        for f in manifest.files.iter().filter(|f| f.curseforge.is_none() && !f.manual) {
-            resolver.download(f, &staging.path().join(OVERRIDES_DIR).join(&f.path)).await?;
+        let (from, to) = (pack_dir.join(OVERRIDES_DIR), staging.path().join(OVERRIDES_DIR));
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        }
+        for f in manifest.files.iter().filter(|f| f.curseforge.is_none()) {
+            match f.own_file(pack_dir) {
+                Some(own) => copy_into(&own, &to.join(&f.path))?,
+                None if f.manual => {}
+                None => resolver.download(f, &to.join(&f.path)).await?,
+            }
         }
         launcher.write_instance(&NewInstance { name, manifest: &manifest, pack_dir: staging.path(), export_dir })?
     } else {
