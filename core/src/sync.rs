@@ -81,8 +81,9 @@ async fn local_changed(w: &WorldRef<'_>, st: Option<&WorldState>) -> Result<bool
     if !w.dir().join("level.dat").is_file() {
         return Ok(false);
     }
-    let fp = w.fingerprint().await?;
-    Ok(st.and_then(|s| s.fingerprint.as_deref()) != Some(fp.as_str()))
+    let Some(known) = st.and_then(|s| s.fingerprint.clone()) else { return Ok(true) };
+    let dir = w.dir();
+    Ok(!blocking(move || world::is_unchanged(&dir, &known)).await??)
 }
 
 /// Version the local copy is based on, if the server still means the same

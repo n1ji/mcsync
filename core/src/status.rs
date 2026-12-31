@@ -108,7 +108,8 @@ fn world_view(state: &SyncState, inst: &Instance, slug: &str, name: String, serv
     let id = world::world_id(slug, &name);
     let here = dir.join("level.dat").is_file();
     let known = state.worlds.get(&world_key(&inst.game_dir, &name)).filter(|w| w.id.as_deref().is_none_or(|i| i == id));
-    let changed = here && world::fingerprint(&dir).ok().as_ref() != known.and_then(|w| w.fingerprint.as_ref());
+    let fingerprint = known.and_then(|w| w.fingerprint.as_deref());
+    let changed = here && !fingerprint.is_some_and(|f| world::is_unchanged(&dir, f).unwrap_or(false));
     let info = server.and_then(|s| s.worlds.get(&id));
     let there = info.filter(|w| w.version > 0);
     let status = match (server.is_some(), here, there) {

@@ -1,6 +1,6 @@
 # Security report: mcsync
 
-- **Date:** 2026-12-25, updated 2026-12-27 for version 0.1.1 and 2026-12-31 for version 0.1.2
+- **Date:** 2026-12-25, updated 2026-12-27 for version 0.1.1 and 2026-12-31 for versions 0.1.2 and 0.1.3
 - **Version / commit:** 0.1.0, branch `feat/easier-setup`, before the first release (the commit with this report, which also has the fixes below)
 - **Verdict:** **SHIP** (policy: block on Medium and above)
 
@@ -12,6 +12,8 @@ There are no findings of Medium or above. Four Low points were fixed on the way.
 **Update for 0.1.1:** the automatic checks were repeated, and everything that changed after the first check was reviewed: where the launchers keep their instances, the Quit item on the Mac, the new license, and a button that opens this repo in the browser (the address is fixed in the app). There is one new Low point (`zbus`), and the verdict stays the same.
 
 **Update for 0.1.2:** mods that can't be downloaded anywhere are now stored on the server, and the other computers get them from there. That change was reviewed, and nothing new was found in it. The automatic checks were repeated too. Two new warnings about the D-Bus libraries came out on 2026-12-29, and fixed versions of those libraries are in 0.1.2 now. The verdict stays the same.
+
+**Update for 0.1.3:** the far view of Distant Horizons is not uploaded anymore, and every computer keeps its own one when it downloads a world. That change was reviewed, and nothing new was found in it. The automatic checks were repeated, and the programs still consist of the same libraries as in 0.1.2. The verdict stays the same.
 
 | Severity | Found | Open after fixes |
 |---|---|---|
@@ -47,12 +49,13 @@ The secret scanner reports three places in `app/index.html` (two of them in the 
 ## Coverage
 | Check | Tool / source | Ran? | Notes |
 |---|---|---|---|
-| Rust dependencies | cargo audit 0.23.0 | yes | 1712 advisories, updated 2026-12-31: 0 vulnerabilities, 6 warnings (all listed above) |
+| Rust dependencies | cargo audit 0.23.0 | yes | 1716 advisories, updated 2026-12-31: 0 vulnerabilities, 6 warnings (all listed above) |
 | Python dependencies | pip-audit | n.a. | no Python |
 | Node dependencies | npm audit --package-lock-only | yes | 0 vulnerabilities |
 | Secrets (working tree + history) | scan_secrets.py --history | yes | 3 hits, all names of form fields |
 | Changes since `main` (`184f393`) | git diff + manual | yes | There was no release yet, so `main` was the base. 41 files reviewed, without tests. 12 candidates checked: file paths, pack ids, world names and map folders from the server; download addresses in a pack; upload paths on the server; guessing or reusing a pairing code; SQL built from table names; `save_settings`; opening folders from the window; inputs of the setup script; inputs of the GitHub workflow. 11 are blocked by checks in the code. `save_settings` needs a script in the window first, so it is listed as Low (and fixed) |
 | Changes since `v0.1.1` | git diff + manual | yes | 6 source files. Checked: names of stored files, hashes that are used as file names, files whose content doesn't match, where a file is put, files made for other launchers, sizes, and the git backup. All are blocked by checks in the code, and tests cover wrong files and wrong names |
+| Changes since `v0.1.2` | git diff + manual | yes | 3 source files. Checked: where the far view files are moved to and what is deleted there (their paths come from the computer's own copy of the world, and a downloaded world can't contain links), and reading the seed out of a downloaded world (at most 64 MB are unpacked, and the number is only compared). Both stay inside the world's folder |
 | Own code review | manual | yes | every server route, every place that writes, moves or deletes files, archive and download checks, logins and pairing. No subprocesses, no `unsafe`, no `innerHTML` or `eval` |
 | Docker / config | manual | yes | distroless image without root, port only on 127.0.0.1, `read_only`, `cap_drop: ALL`, `no-new-privileges`. `setup.sh` checks its input and writes `.env` readable only for its owner |
 | Web app | manual | yes | JSON API, login on every `/v1` route except pairing, size limits on every route, `nosniff`, `no-store` |

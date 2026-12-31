@@ -103,6 +103,40 @@ async fn one_button_moves_everything_to_the_other_computer() {
 }
 
 #[tokio::test]
+async fn every_computer_keeps_its_own_far_view() {
+    let (srv, host, tmp) = setup().await;
+    let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
+    let (on_pc, on_mac) = (pc.player(|_| {}), mac.player(|_| {}));
+    let a = pc.make_instance(&["sodium-1.jar"]);
+    put(&a, LEVEL, "day 1");
+    let far = "saves/World/data/DistantHorizons.sqlite";
+    play(&pc, &on_pc, &a, || put(&a, far, "seen on the pc")).await;
+
+    let got = on_mac.install("my-pack", &mac.launcher, &|_| {}).await.unwrap();
+    let mcsync_core::packsync::Installed::Instance { instance: b, .. } = got else { panic!("{got:?}") };
+    play(&mac, &on_mac, &b, || {
+        assert_eq!(read(&b, LEVEL), "day 1");
+        assert!(!b.game_dir.join(far).exists(), "the mod builds it there");
+        put(&b, far, "seen on the mac");
+        put(&b, LEVEL, "day 2");
+    })
+    .await;
+    play(&pc, &on_pc, &a, || {
+        assert_eq!(read(&a, LEVEL), "day 2");
+        assert_eq!(read(&a, far), "seen on the pc");
+        put(&a, far, "seen even more on the pc");
+    })
+    .await;
+
+    // That alone is nothing to upload.
+    for (p, i) in [(&on_pc, &a), (&on_mac, &b)] {
+        let d = p.detail(&instance_key(i)).await.unwrap();
+        assert_eq!(d.worlds[0].status, Copy::Synced, "{d:?}");
+    }
+    assert_eq!(pc.client.world(&world_id("my-pack", "World")).await.unwrap().unwrap().version, 2);
+}
+
+#[tokio::test]
 async fn questions_about_mods_hold_no_locks() {
     let (srv, host, tmp) = setup().await;
     let (pc, mac) = (Computer::new(&srv, &host, tmp.path(), 0), Computer::new(&srv, &host, tmp.path(), 1));
