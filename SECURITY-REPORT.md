@@ -1,6 +1,6 @@
 # Security report: mcsync
 
-- **Date:** 2026-12-25, updated 2026-12-27 for versions 0.1.1 and 0.1.2
+- **Date:** 2026-12-25, updated 2026-12-27 for version 0.1.1 and 2026-12-31 for version 0.1.2
 - **Version / commit:** 0.1.0, branch `feat/easier-setup`, before the first release (the commit with this report, which also has the fixes below)
 - **Verdict:** **SHIP** (policy: block on Medium and above)
 
@@ -11,14 +11,14 @@ There are no findings of Medium or above. Four Low points were fixed on the way.
 
 **Update for 0.1.1:** the automatic checks were repeated, and everything that changed after the first check was reviewed: where the launchers keep their instances, the Quit item on the Mac, the new license, and a button that opens this repo in the browser (the address is fixed in the app). There is one new Low point (`zbus`), and the verdict stays the same.
 
-**Update for 0.1.2:** mods that can't be downloaded anywhere are now stored on the server, and the other computers get them from there. That change was reviewed, and the automatic checks were repeated with the same results. Nothing new was found, so the verdict stays the same.
+**Update for 0.1.2:** mods that can't be downloaded anywhere are now stored on the server, and the other computers get them from there. That change was reviewed, and nothing new was found in it. The automatic checks were repeated too. Two new warnings about the D-Bus libraries came out on 2026-12-29, and fixed versions of those libraries are in 0.1.2 now. The verdict stays the same.
 
 | Severity | Found | Open after fixes |
 |---|---|---|
 | Critical | 0 | 0 |
 | High | 0 | 0 |
 | Medium | 0 | 0 |
-| Low / Info | 10 | 6 |
+| Low / Info | 10 | 5 |
 
 ## Findings (Medium and above first)
 None.
@@ -29,12 +29,12 @@ Fixed:
 - Uploaded files were not written out to disk before the database referred to them. A power cut on the server could have left a damaged world or pack file that other computers can't use.
 - The git backup of packs didn't mention that mod settings can contain passwords or server addresses. The settings window and the README now ask for a private repo.
 - `git2` 0.20: RUSTSEC-2026-0183, -0184 and -0706 (unsound functions that mcsync doesn't call). Updated to 0.22.
+- `zbus` 5.19.0 and `zvariant` 5.15.1 (RUSTSEC-2026-0724, -0740 and -0741, rated Medium): other programs on the same computer can cut a program off from D-Bus or make it use a lot of memory. Low here, because only Tauri's Linux version contains them, and that is not built or released. Updated to 5.19.2 and 5.15.2 in version 0.1.2, and the programs for Windows and Mac and the server still consist of the same parts as before (`cargo tree --target`).
 
 Open:
 - Every connected computer can add mods for all the others, and mods are programs. This is how the app works, so a pairing code or a device token has to be treated like a password. The README says so. `mcsync-server revoke` disconnects a computer. Since 0.1.2 the file of a mod can also come from the server itself. That gives a connected computer (or somebody who controls the server) nothing new, because a pack could already point to any file on GitHub.
 - The apps are not signed by Microsoft or Apple, so nobody vouches for a download except this repo. Releases include `SHA256SUMS.txt`.
 - `glib` 0.18 (RUSTSEC-2024-0429, GHSA-wrw7-89jp-8q8g): only in Tauri's Linux version, which is not built or released.
-- `zbus` 5 (RUSTSEC-2026-0724, GHSA-pw6x-mf6v-82h4, published 2026-12-26, rated Medium): other programs on the same computer can cut a program off from D-Bus. Low here, because D-Bus only exists in Tauri's Linux version, which is not built or released. The programs for Windows and Mac and the server don't contain it (`cargo tree --target`). The fix needs `zbus` 6.9, and Tauri 2 doesn't use that yet.
 - Unmaintained: `chrono` (RUSTSEC-2026-0543), `proc-macro-error` (build time), `zbus_names`, `zvariant`, `zvariant_derive` (only with `zbus`). No known vulnerabilities. Watch upstream.
 - Docker base images are pinned to a version, not to a digest.
 
@@ -47,7 +47,7 @@ The secret scanner reports three places in `app/index.html` (two of them in the 
 ## Coverage
 | Check | Tool / source | Ran? | Notes |
 |---|---|---|---|
-| Rust dependencies | cargo audit 0.23.0 | yes | 1695 advisories, updated 2026-12-27: 1 vulnerability (`zbus`), 6 warnings (all listed above) |
+| Rust dependencies | cargo audit 0.23.0 | yes | 1712 advisories, updated 2026-12-31: 0 vulnerabilities, 6 warnings (all listed above) |
 | Python dependencies | pip-audit | n.a. | no Python |
 | Node dependencies | npm audit --package-lock-only | yes | 0 vulnerabilities |
 | Secrets (working tree + history) | scan_secrets.py --history | yes | 3 hits, all names of form fields |
