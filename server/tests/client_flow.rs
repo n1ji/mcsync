@@ -92,6 +92,47 @@ async fn two_devices_sync_and_resolve_conflicts() {
     assert!(matches!(pull_world(&mac, &mut st_b, &wb, None).await.unwrap(), Outcome::UpToDate { version: 3, .. }));
 }
 
+/// Up to version 0.1.2, the far view of Distant Horizons counted as a part
+/// of the world.
+#[tokio::test]
+async fn the_update_from_0_1_2_causes_no_upload_and_no_question() {
+    let srv = common::start(|_| {}).await;
+    let laptop = SyncClient::new(&srv.url, &srv.tokens[0]).unwrap();
+    let mac = SyncClient::new(&srv.url, &srv.tokens[1]).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (game_a, game_b) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (mut st_a, mut st_b) = (SyncState::default(), SyncState::default());
+    let id = world_id("Pack", "World");
+    let wa = WorldRef { game_dir: &game_a, world: "World", id: id.clone(), progress: &|_, _| {} };
+    let wb = WorldRef { game_dir: &game_b, world: "World", id: id.clone(), progress: &|_, _| {} };
+
+    make_world(&game_a, b"laptop-1");
+    let far = "data/DistantHorizons.sqlite";
+    std::fs::create_dir_all(game_a.join("saves/World/data")).unwrap();
+    std::fs::write(game_a.join("saves/World").join(far), "far").unwrap();
+    for (file, secs) in [("level.dat", 1_700_000_000), (far, 1_700_000_001), ("region/r.0.0.mca", 1_700_000_002)] {
+        let f = std::fs::File::options().write(true).open(game_a.join("saves/World").join(file)).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+    }
+    laptop.lock(&id).await.unwrap();
+    push_world(&laptop, &mut st_a, &wa, None).await.unwrap();
+    // What version 0.1.2 would have recorded.
+    let known = "35b74800bd116c417f903146a8f385e96d9de057".to_string();
+    st_a.worlds.values_mut().next().unwrap().fingerprint = Some(known);
+    assert_eq!(
+        push_world(&laptop, &mut st_a, &wa, None).await.unwrap(),
+        Outcome::UpToDate { version: 1, local_changed: false }
+    );
+    laptop.unlock(&id).await.unwrap();
+
+    pull_world(&mac, &mut st_b, &wb, None).await.unwrap();
+    std::fs::write(game_b.join("saves/World/level.dat"), b"mac-2").unwrap();
+    mac.lock(&id).await.unwrap();
+    push_world(&mac, &mut st_b, &wb, None).await.unwrap();
+    assert!(matches!(pull_world(&laptop, &mut st_a, &wa, None).await.unwrap(), Outcome::Pulled { version: 2, .. }));
+    assert_eq!(level(&game_a), b"mac-2");
+}
+
 #[tokio::test]
 async fn worlds_move_to_a_new_server() {
     let (old, new) = (common::start(|_| {}).await, common::start(|_| {}).await);

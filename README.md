@@ -64,7 +64,7 @@ Sometimes mcsync has to ask you something:
 - **Nothing is lost if you pick the wrong thing.** Replaced mods and settings move to `.mcsync-backup` in the instance folder, and replaced worlds move to `saves/.mcsync-backups` (the last 5 of every world). The server also keeps the last 10 versions of every world.
 - **Forgot to press Play?** There is a setting for that: "Sync after playing, even if I didn't press Play here". If mcsync is open, it notices the game and uploads everything when you quit. It can't download anything before the game though, because by then the game is already running.
 
-mcsync never syncs account files, logs, crash reports, caches or screenshots.
+mcsync never syncs account files, logs, crash reports, caches or screenshots. It also leaves out what Distant Horizons saves for its far view, because that can get several times bigger than the world itself. So every computer keeps its own, and on a new computer the mod builds it again while you play.
 
 ## If something isn't found
 
